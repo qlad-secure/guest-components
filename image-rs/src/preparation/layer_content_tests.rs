@@ -254,6 +254,23 @@ async fn gzip_trailer_truncation_and_trailing_garbage_cannot_be_hidden_by_a_deco
 }
 
 #[tokio::test]
+async fn numeric_metadata_above_builder_width_is_rejected_before_sealing() {
+    for (offset, digits) in [(108, "10000000"), (116, "10000000"), (136, "100000000000")] {
+        let mut tar = valid_tar();
+        tar[offset..offset + digits.len()].copy_from_slice(digits.as_bytes());
+        tar[148..156].fill(b' ');
+        let sum: u64 = tar[..TAR_BLOCK].iter().map(|byte| u64::from(*byte)).sum();
+        tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let fixture = Fixture::new(tar, false);
+        assert_eq!(
+            fixture.run(fixture.limits()).await.err(),
+            Some(LayerContentError::UnsupportedArchive),
+            "field at {offset}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn malformed_or_unsupported_archives_are_rejected_after_actual_decryption() {
     for case in [
         "checksum",

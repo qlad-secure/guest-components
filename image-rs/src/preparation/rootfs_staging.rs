@@ -49,8 +49,28 @@ pub enum RootfsStagingError {
     TypeCollision,
     #[error("rootfs staging filesystem operation failed")]
     FileOperation,
+    #[error("rootfs staging file write failed")]
+    WriteFailed,
     #[error("rootfs staging cleanup failed")]
     CleanupFailed,
+}
+
+/// A failed construction never returns a staging capability. Both fields
+/// contain only local failure categories and carry no archive paths or data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{cause} (cleanup failed: {cleanup_failed})")]
+pub struct StagingFailure {
+    pub cause: RootfsStagingError,
+    pub cleanup_failed: bool,
+}
+
+impl From<RootfsStagingError> for StagingFailure {
+    fn from(cause: RootfsStagingError) -> Self {
+        Self {
+            cause,
+            cleanup_failed: false,
+        }
+    }
 }
 
 /// Trusted provisioning input, never a path selected by an image or host RPC.
@@ -200,16 +220,27 @@ impl RootfsStaging {
         parent: PrivateStagingParent,
         layers: Vec<CheckedLayerContent>,
         limits: RootfsStagingLimits,
-    ) -> Result<Self, RootfsStagingError> {
+    ) -> Result<Self, StagingFailure> {
+        Self::with_writer(parent, layers, limits, |file, bytes| {
+            file.write_all_at(bytes, 0)
+        })
+    }
+
+    fn with_writer(
+        parent: PrivateStagingParent,
+        layers: Vec<CheckedLayerContent>,
+        limits: RootfsStagingLimits,
+        write: impl Fn(&File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<Self, StagingFailure> {
         limits.validate()?;
         validate_parent(&parent.0)?;
         if layers.is_empty() || layers.len() > limits.layers {
-            return Err(RootfsStagingError::TooLarge);
+            return Err(RootfsStagingError::TooLarge.into());
         }
         let mut total_tar_bytes = 0usize;
         for (index, layer) in layers.iter().enumerate() {
             if usize::try_from(layer.original_index()).ok() != Some(index) {
-                return Err(RootfsStagingError::LayerOrder);
+                return Err(RootfsStagingError::LayerOrder.into());
             }
             let len =
                 usize::try_from(layer.tar_byte_len()).map_err(|_| RootfsStagingError::TooLarge)?;
@@ -244,11 +275,25 @@ impl RootfsStaging {
             },
             cleaned: false,
         };
+        if let Err(cause) = staging.apply_layers(layers, limits, &write) {
+            return Err(StagingFailure {
+                cause,
+                cleanup_failed: staging.cleanup().is_err(),
+            });
+        }
+        Ok(staging)
+    }
+
+    fn apply_layers(
+        &mut self,
+        layers: Vec<CheckedLayerContent>,
+        limits: RootfsStagingLimits,
+        write: &impl Fn(&File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<(), RootfsStagingError> {
         #[cfg(feature = "launch-preparation-executable")]
         {
-            let stat = fstat(&staging.root).map_err(|_| RootfsStagingError::FileOperation)?;
-            staging
-                .nodes
+            let stat = fstat(&self.root).map_err(|_| RootfsStagingError::FileOperation)?;
+            self.nodes
                 .get_mut(".")
                 .expect("root inventory exists")
                 .identity = Some((stat.st_dev, stat.st_ino));
@@ -273,10 +318,10 @@ impl RootfsStaging {
             let entries = parse_ustar(&tar, layer.limits())
                 .map_err(|_| RootfsStagingError::ArchiveRejected)?;
             for entry in entries {
-                staging.apply_entry(entry, limits)?;
+                self.apply_entry_with_writer(entry, limits, write)?;
             }
         }
-        Ok(staging)
+        Ok(())
     }
 
     pub fn summary(&self) -> &RootfsStagingSummary {
@@ -294,10 +339,20 @@ impl RootfsStaging {
         self.cleanup()
     }
 
+    #[cfg(test)]
     fn apply_entry(
         &mut self,
         entry: TarEntry<'_>,
         limits: RootfsStagingLimits,
+    ) -> Result<(), RootfsStagingError> {
+        self.apply_entry_with_writer(entry, limits, &|file, bytes| file.write_all_at(bytes, 0))
+    }
+
+    fn apply_entry_with_writer(
+        &mut self,
+        entry: TarEntry<'_>,
+        limits: RootfsStagingLimits,
+        write: &impl Fn(&File, &[u8]) -> std::io::Result<()>,
     ) -> Result<(), RootfsStagingError> {
         if self.summary.applied_entries >= limits.applied_entries
             || entry.path.len() > limits.path_bytes
@@ -379,8 +434,7 @@ impl RootfsStaging {
         );
         fchmod(&file, Mode::S_IRUSR | Mode::S_IWUSR)
             .map_err(|_| RootfsStagingError::FileOperation)?;
-        file.write_all_at(entry.payload, 0)
-            .map_err(|_| RootfsStagingError::FileOperation)?;
+        write(&file, entry.payload).map_err(|_| RootfsStagingError::WriteFailed)?;
         #[cfg(feature = "launch-preparation-executable")]
         {
             let stat = fstat(&file).map_err(|_| RootfsStagingError::FileOperation)?;
@@ -519,14 +573,14 @@ fn validate_parent(parent: &File) -> Result<(), RootfsStagingError> {
     Ok(())
 }
 
-fn create_root(parent: &File) -> Result<(String, File), RootfsStagingError> {
+fn create_root(parent: &File) -> Result<(String, File), StagingFailure> {
     for _ in 0..8 {
         let mut random = [0u8; 16];
         // SAFETY: the output buffer is valid for exactly random.len() bytes.
         if unsafe { libc::getrandom(random.as_mut_ptr().cast(), random.len(), 0) }
             != random.len() as isize
         {
-            return Err(RootfsStagingError::FileOperation);
+            return Err(RootfsStagingError::FileOperation.into());
         }
         let name = format!(
             "onb17-staging-{}",
@@ -537,7 +591,7 @@ fn create_root(parent: &File) -> Result<(String, File), RootfsStagingError> {
         );
         match mkdirat(parent, name.as_str(), Mode::S_IRWXU) {
             Err(Errno::EEXIST) => continue,
-            Err(_) => return Err(RootfsStagingError::FileOperation),
+            Err(_) => return Err(RootfsStagingError::FileOperation.into()),
             Ok(()) => (),
         }
         let result = open_directory(parent, &name).and_then(|root| {
@@ -546,13 +600,13 @@ fn create_root(parent: &File) -> Result<(String, File), RootfsStagingError> {
         });
         return match result {
             Ok(root) => Ok((name, root)),
-            Err(error) => {
-                let _ = unlinkat(parent, name.as_str(), UnlinkatFlags::RemoveDir);
-                Err(error)
-            }
+            Err(error) => Err(StagingFailure {
+                cause: error,
+                cleanup_failed: unlinkat(parent, name.as_str(), UnlinkatFlags::RemoveDir).is_err(),
+            }),
         };
     }
-    Err(RootfsStagingError::FileOperation)
+    Err(RootfsStagingError::FileOperation.into())
 }
 
 fn open_directory(root: &File, path: &str) -> Result<File, RootfsStagingError> {

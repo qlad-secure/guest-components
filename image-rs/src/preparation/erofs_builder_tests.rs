@@ -219,6 +219,37 @@ fn image_bytes(backing: &VerifiedErofsBacking) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn native_erofs_reads_back_full_ustar_id_and_time_widths() {
+    let parent = Parent::new();
+    let mut item = file("boundary", b"data");
+    item.uid = 0o7777777;
+    item.gid = 0o7777777;
+    item.mtime = 0o77777777777;
+    let layer = checked(0, &[item]).await;
+    let staging =
+        RootfsStaging::from_checked_layers(parent.capability(), vec![layer], stage_limits())
+            .unwrap();
+    let input = staging
+        .builder_input(build_limits().input, &|| false)
+        .unwrap();
+    let node = input
+        .nodes
+        .iter()
+        .find(|node| node.path == "boundary")
+        .unwrap();
+    assert_eq!(
+        (node.uid, node.gid, node.mtime),
+        (0o7777777, 0o7777777, 0o77777777777)
+    );
+    let backing = builder_with_limits(build_limits())
+        .build(&staging, &|| false)
+        .unwrap();
+    verify_erofs(&image_bytes(&backing), &input.nodes).unwrap();
+    staging.discard().unwrap();
+    parent.assert_no_staging();
+}
+
+#[tokio::test]
 async fn native_erofs_preserves_final_desired_metadata_and_has_strong_data_only_seals() {
     let parent = Parent::new();
     let staging = staging(&parent).await;
@@ -457,7 +488,7 @@ fn fake_builder(
     // the child as soon as the final pathname appears.
     let code = format!(
         concat!(
-            "#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include <fcntl.h>\n#include <signal.h>\n#include <sys/prctl.h>\n",
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include <fcntl.h>\n#include <signal.h>\n#include <sys/prctl.h>\n#include <sys/stat.h>\n",
             "int main(int argc,char**argv){{FILE*p=fopen({:?},\"w\");if(!p)return 91;",
             "if(fprintf(p,\"%d\\n\",getpid())<0)return 92;if(fclose(p)!=0)return 93;",
             "if(rename({:?},{:?})!=0)return 94;{} }}\n"
@@ -543,4 +574,71 @@ async fn hung_children_are_killed_and_reaped_on_deadline_and_inflight_cancellati
         staging.discard().unwrap();
         parent.assert_no_staging();
     }
+}
+
+#[tokio::test]
+async fn failed_builder_reports_scratch_cleanup_failure() {
+    let parent = Parent::new();
+    let staged = staging(&parent).await;
+    let (builder, pidfile) = fake_builder(
+        &parent,
+        r#"if(chdir(getenv("TMPDIR")) || mkdir("residue",0700)) return 0;return 7;"#,
+        build_limits(),
+    );
+    assert_eq!(
+        builder.build(&staged, &|| false).err(),
+        Some(ErofsBuildError::Cleanup {
+            primary: Some(BuilderProcessFailure::ChildFailed),
+            reap_failed: false,
+            scratch_failed: true
+        })
+    );
+    assert_reaped(&pidfile);
+    staged.discard().unwrap();
+}
+
+#[test]
+fn external_reap_reports_lost_child_without_reusing_pid() {
+    let child = Command::new("/bin/true").spawn().unwrap();
+    let mut status = 0;
+    let pid = child.id() as i32;
+    // SAFETY: the test owns this direct child and its status buffer.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    let mut owned = ReapedChild(Some(child));
+    assert_eq!(owned.stop().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    assert!(owned.0.is_none());
+}
+
+#[tokio::test]
+async fn cancellation_keeps_reap_and_scratch_failures() {
+    let parent = Parent::new();
+    let staged = staging(&parent).await;
+    let release = parent.0.join("exit");
+    let body = format!(
+        r#"while(access({:?}, F_OK)) usleep(1000);if(chdir(getenv("TMPDIR")) || mkdir("residue",0700)) return 1;return 7;"#,
+        release
+    );
+    let (builder, pidfile) = fake_builder(&parent, &body, build_limits());
+    let failure = builder
+        .build(&staged, &|| {
+            let Ok(contents) = fs::read_to_string(&pidfile) else {
+                return false;
+            };
+            let pid = contents.trim().parse().unwrap();
+            fs::write(&release, []).unwrap();
+            let mut status = 0;
+            // SAFETY: this fixture owns the direct child, which exits on its own.
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            true
+        })
+        .err();
+    assert_eq!(
+        failure,
+        Some(ErofsBuildError::Cleanup {
+            primary: Some(BuilderProcessFailure::Cancelled),
+            reap_failed: true,
+            scratch_failed: true
+        })
+    );
+    staged.discard().unwrap();
 }

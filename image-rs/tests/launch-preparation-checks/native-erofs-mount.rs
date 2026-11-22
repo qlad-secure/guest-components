@@ -75,11 +75,14 @@ fn preflight() -> Check<()> {
     if cap & (1 << 21) == 0 {
         return Err("CAP_SYS_ADMIN is required; no privileged mount was attempted".into());
     }
-    let own = fs::read_link("/proc/self/ns/user").map_err(|_| "user namespace unavailable")?;
-    let initial =
-        fs::read_link("/proc/1/ns/user").map_err(|_| "PID1 user namespace unavailable")?;
-    if own != initial {
-        return Err("run in the host/PID1 user namespace; userns-root cannot mount EROFS".into());
+    // The fixture can also run as init inside a test VM without CONFIG_USER_NS.
+    if std::process::id() != 1 {
+        let own = fs::read_link("/proc/self/ns/user").map_err(|_| "user namespace unavailable")?;
+        let initial =
+            fs::read_link("/proc/1/ns/user").map_err(|_| "PID1 user namespace unavailable")?;
+        if own != initial {
+            return Err("run in the host/PID1 user namespace; userns-root cannot mount EROFS".into());
+        }
     }
     let filesystems = bounded_read(Path::new("/proc/filesystems"), 1024 * 1024)?;
     let filesystems = std::str::from_utf8(&filesystems).map_err(|_| "invalid filesystem list")?;
@@ -103,6 +106,8 @@ fn acceptance() -> Check<Value> {
         .map_err(|_| "fixture runtime creation failed")?;
     let before = bounded_read(Path::new("/proc/self/mountinfo"), 2 * 1024 * 1024)?;
     let fd_before = descriptor_count()?;
+    #[cfg(feature = "launch-preparation-receive")]
+    runtime.block_on(gcp_inventory_boundary(&tool))?;
     let (parent, staging) = runtime.block_on(fixture_staging(0o555, false))?;
     let backing = tool
         .build(&staging, &|| false)
@@ -230,6 +235,84 @@ fn acceptance() -> Check<Value> {
     }))
 }
 
+#[cfg(feature = "launch-preparation-receive")]
+async fn gcp_inventory_boundary(tool: &TrustedErofsBuilder) -> Check<()> {
+    use onb17_sealed_image_source_checks::preparation::{
+        launch_spec::{GCP_PATH_BYTES, GCP_PATH_COMPONENTS},
+        received_view::{ReceivedMountedView, ReceivedOriginExpectation, ReceivedViewLimits},
+        rootfs_staging::RootfsStagingError,
+    };
+    use std::os::fd::AsFd;
+
+    let parent = Parent::new()?;
+    let spec = bound_spec_for("/app", "/")?;
+    for depth in [32, 33] {
+        let path = vec!["d"; depth].join("/");
+        let payload = elf();
+        let mut app = file("app", &payload);
+        app.mode = 0o555;
+        let layer = checked(0, &[app, file(&path, b"nested")]).await?;
+        let staged = RootfsStaging::from_checked_layers(
+            parent.capability()?,
+            vec![layer],
+            RootfsStagingLimits {
+                layers: 1,
+                total_tar_bytes: 64 << 10,
+                applied_entries: 2,
+                inodes: 64,
+                write_bytes: 64 << 10,
+                live_file_bytes: 64 << 10,
+                path_bytes: GCP_PATH_BYTES,
+                path_components: GCP_PATH_COMPONENTS,
+            },
+        );
+        if depth == 33 {
+            ensure(
+                matches!(staged, Err(RootfsStagingError::TooLarge)),
+                "depth 33 accepted or wrong staging error",
+            )?;
+        } else {
+            let staging = staged.map_err(|err| format!("boundary staging: {err}"))?;
+            let backing = tool
+                .build(&staging, &|| false)
+                .map_err(|err| format!("boundary build: {err}"))?;
+            let mut mount = mount_limits();
+            mount.view.inodes = 64;
+            mount.view.path_bytes = GCP_PATH_BYTES;
+            mount.view.path_components = GCP_PATH_COMPONENTS;
+            let view = ReceivedMountedView::from_sealed_origin(
+                backing
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .map_err(|err| err.to_string())?,
+                ReceivedOriginExpectation {
+                    image_sha384: *backing.summary().image_sha384(),
+                    byte_len: backing.summary().byte_len(),
+                },
+                &spec,
+                elf_limits(),
+                ReceivedViewLimits {
+                    mount,
+                    inventory_path_bytes: 64 << 10,
+                },
+                &|| false,
+            )
+            .map_err(|err| format!("boundary receiver: {err:?}"))?;
+            let summary = view.summary().executable();
+            ensure(
+                summary.inodes() == 34
+                    && summary.executable() == "/app"
+                    && summary.executable_sha384() == hex(&Sha384::digest(&payload)),
+                "boundary readback mismatch",
+            )?;
+            staging.discard().map_err(|err| err.to_string())?;
+        }
+        parent.empty()?;
+    }
+    println!("GCP inventory: depth 32 passed mounted /app readback; depth 33 rejected during staging");
+    Ok(())
+}
+
 fn configured_builder() -> Check<TrustedErofsBuilder> {
     let path =
         PathBuf::from(std::env::var_os("ONB17_EROFS_MKFS").ok_or("set pinned native tool path")?);
@@ -250,7 +333,7 @@ fn configured_builder() -> Check<TrustedErofsBuilder> {
         ErofsBuildLimits {
             input: BuilderInputLimits {
                 tar_bytes: 256 * 1024,
-                inodes: 32,
+                inodes: 64,
                 live_file_bytes: 128 * 1024,
             },
             output_bytes: 1024 * 1024,
@@ -285,10 +368,13 @@ fn elf_limits() -> StaticElfLimits {
     }
 }
 fn bound_spec(cwd: &str) -> Check<BoundEffectiveSpec> {
+    bound_spec_for("/bin/app", cwd)
+}
+fn bound_spec_for(executable: &str, cwd: &str) -> Check<BoundEffectiveSpec> {
     let raw=serde_json::to_vec(&json!({
         "ociVersion":"1.2.1","root":{"path":"rootfs","readonly":true},
         "process":{"terminal":false,"user":{"uid":1000,"gid":1000,"additionalGids":[]},
-            "args":["/bin/app"],"env":["HOME=/"],"cwd":cwd,"noNewPrivileges":true,
+            "args":[executable],"env":["HOME=/"],"cwd":cwd,"noNewPrivileges":true,
             "capabilities":{"bounding":[],"effective":[],"inheritable":[],"permitted":[],"ambient":[]}},
         "mounts":[],"linux":{"namespaces":[{"type":"mount"},{"type":"pid"},{"type":"ipc"},{"type":"uts"},{"type":"network"}],
             "seccomp":{"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":1,"architectures":["SCMP_ARCH_X86_64"],

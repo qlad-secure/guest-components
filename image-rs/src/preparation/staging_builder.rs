@@ -5,13 +5,15 @@
 //! No caller pathname, file list, digest assertion or workspace FD is accepted.
 
 use super::*;
-use crate::preparation::{erofs_reader::ExpectedNode, SealedImageBytes};
+use crate::preparation::{
+    erofs_reader::ExpectedNode,
+    layer_content::{USTAR_ID_MAX, USTAR_TIME_MAX},
+    SealedImageBytes,
+};
 use nix::sys::stat::FileStat;
 
 const BLOCK: usize = 512;
 const CHUNK: usize = 8192;
-const USTAR_ID_MAX: u64 = 0o7777777;
-const USTAR_TIME_MAX: u64 = 0o77777777777;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BuilderInputLimits {
@@ -329,12 +331,12 @@ pub(crate) struct BuilderScratch {
     cleaned: bool,
 }
 impl RootfsStaging {
-    pub(crate) fn builder_scratch(&self) -> Result<BuilderScratch, BuilderInputError> {
+    pub(crate) fn builder_scratch(&self) -> Result<BuilderScratch, StagingFailure> {
         let parent = self
             .parent
             .try_clone()
-            .map_err(|_| BuilderInputError::FileOperation)?;
-        let (name, root) = create_root(&parent).map_err(|_| BuilderInputError::FileOperation)?;
+            .map_err(|_| RootfsStagingError::FileOperation)?;
+        let (name, root) = create_root(&parent)?;
         Ok(BuilderScratch {
             root,
             parent,

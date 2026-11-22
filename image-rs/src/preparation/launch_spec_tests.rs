@@ -279,6 +279,24 @@ fn namespace_joins_duplicates_and_seccomp_expansion_are_rejected() {
 }
 
 #[test]
+fn gcp_limits_cover_the_deepest_permitted_seccomp_shape() {
+    let policy = policy();
+    let mut value = fixture_value();
+    let rules: Vec<_> = policy
+        .seccomp_syscalls
+        .iter()
+        .map(|name| json!({"names": [name], "action": "SCMP_ACT_ALLOW"}))
+        .collect();
+    value["linux"]["seccomp"]["syscalls"] = json!(rules);
+    let raw = serde_json::to_vec(&value).unwrap();
+    assert_eq!(rules.len(), GCP_SPEC_LIMITS.syscalls);
+    // The deepest allowed field is linux.seccomp.syscalls[].names[].
+    assert!(check_depth(&raw, 5).is_err());
+    check_depth(&raw, 6).unwrap();
+    BoundEffectiveSpec::parse(&raw, &digest(&raw), &policy, GCP_SPEC_LIMITS).unwrap();
+}
+
+#[test]
 fn exact_caps_are_accepted_and_each_input_budget_rejects_overflow() {
     let value = fixture_value();
     let raw = serde_json::to_vec(&value).unwrap();

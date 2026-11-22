@@ -23,6 +23,9 @@ const READ_CHUNK: usize = 8192;
 // Cooperative scheduling granularity, not an accepted-content/deployment limit.
 const YIELD_BYTES: usize = 512 * 1024;
 const TAR_BLOCK: usize = 512;
+// The builder writes octal fields with a trailing NUL.
+pub(super) const USTAR_ID_MAX: u64 = 0o7777777;
+pub(super) const USTAR_TIME_MAX: u64 = 0o77777777777;
 
 /// Expectations are metadata inputs, not an image-signature or origin witness.
 pub struct LayerContentExpectation<'a> {
@@ -438,6 +441,9 @@ pub(super) fn parse_ustar(
         let uid = octal(&header[108..116])?;
         let gid = octal(&header[116..124])?;
         let mtime = octal(&header[136..148])?;
+        if uid > USTAR_ID_MAX || gid > USTAR_ID_MAX || mtime > USTAR_TIME_MAX {
+            return Err(LayerContentError::UnsupportedArchive);
+        }
         let size =
             usize::try_from(octal(&header[124..136])?).map_err(|_| LayerContentError::TooLarge)?;
         if size > limits.file_bytes {

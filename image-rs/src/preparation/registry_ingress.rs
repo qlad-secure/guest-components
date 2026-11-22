@@ -347,7 +347,7 @@ impl TrustedRegistry {
                 return Err(RegistryIngressError::ContentMismatch);
             }
             output
-                .try_reserve_exact(chunk.len())
+                .try_reserve(chunk.len())
                 .map_err(|_| RegistryIngressError::TooLarge)?;
             output.extend_from_slice(&chunk);
             hash.update(&chunk);

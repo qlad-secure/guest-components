@@ -406,3 +406,46 @@ fn every_staging_budget_is_required_and_machine_size_overflow_is_rejected() {
         }
     }
 }
+
+#[tokio::test]
+async fn partial_write_reports_cleanup_outcome() {
+    for block_cleanup in [false, true] {
+        let parent = Parent::new();
+        let layer = checked(0, &[file("data", b"abc")]).await;
+        let failure = RootfsStaging::with_writer(
+            parent.capability(),
+            vec![layer],
+            limits(),
+            |file, bytes| {
+                file.write_all_at(&bytes[..1], 0)?;
+                assert_eq!(file.metadata()?.len(), 1);
+                if block_cleanup {
+                    let root = fs::read_dir(&parent.0)?.next().unwrap()?.path();
+                    fs::write(root.join("untracked"), [])?;
+                }
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            failure,
+            StagingFailure {
+                cause: RootfsStagingError::WriteFailed,
+                cleanup_failed: block_cleanup
+            }
+        );
+        if block_cleanup {
+            let root = fs::read_dir(&parent.0)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert!(!root.join("data").exists());
+            fs::remove_file(root.join("untracked")).unwrap();
+            fs::remove_dir(root).unwrap();
+        }
+        parent.assert_empty();
+    }
+}

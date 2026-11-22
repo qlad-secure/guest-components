@@ -33,6 +33,21 @@ pub struct EffectiveSpecLimits {
     pub json_depth: usize,
 }
 
+/// GCP workload path bounds used by candidate validation and image inventory.
+pub const GCP_PATH_BYTES: usize = 256;
+pub const GCP_PATH_COMPONENTS: usize = 32;
+pub const GCP_SPEC_LIMITS: EffectiveSpecLimits = EffectiveSpecLimits {
+    spec_bytes: 256 << 10,
+    args: 32,
+    env: 64,
+    string_bytes: 4096,
+    total_string_bytes: 32 << 10,
+    path_bytes: GCP_PATH_BYTES,
+    path_components: GCP_PATH_COMPONENTS,
+    syscalls: 3,
+    json_depth: 16,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum EffectiveSpecError {
     #[error("launch candidate limits are invalid")]

@@ -4,7 +4,7 @@
 //!
 //! The synchronous caller owns scheduling. The preparation runtime bounds active
 //! workers; this module never starts a background worker. A child is killed and
-//! reaped before any error returns. The trusted process and guest kernel must
+//! reaped on exit, with cleanup failures reported explicitly. The trusted process and guest kernel must
 //! exclude hostile same-UID/root management; seals alone do not provide that
 //! isolation. This result is neither a mount nor permission to start a task.
 
@@ -105,10 +105,33 @@ pub enum ErofsBuildError {
     ChildFailed,
     #[error("EROFS builder file or process operation failed")]
     Operation,
+    #[error("EROFS builder cleanup failed (primary: {primary:?}, reap: {reap_failed}, scratch: {scratch_failed})")]
+    Cleanup {
+        primary: Option<BuilderProcessFailure>,
+        reap_failed: bool,
+        scratch_failed: bool,
+    },
     #[error("EROFS builder output rejected")]
     OutputRejected,
     #[error("EROFS image differs from the checked staging input")]
     ParityRejected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuilderProcessFailure {
+    Operation,
+    Cancelled,
+    ChildFailed,
+}
+
+impl From<BuilderProcessFailure> for ErofsBuildError {
+    fn from(reason: BuilderProcessFailure) -> Self {
+        match reason {
+            BuilderProcessFailure::Operation => Self::Operation,
+            BuilderProcessFailure::Cancelled => Self::Cancelled,
+            BuilderProcessFailure::ChildFailed => Self::ChildFailed,
+        }
+    }
 }
 
 /// Exact tool bytes are copied into an immutable executable memfd before use.
@@ -203,9 +226,17 @@ impl TrustedErofsBuilder {
         );
         // The input is newly created with offset zero and has never been given
         // to another reader. Its immutable inode seals survive this alias.
-        let mut scratch = staging
-            .builder_scratch()
-            .map_err(|_| ErofsBuildError::Operation)?;
+        let mut scratch = staging.builder_scratch().map_err(|error| {
+            if error.cleanup_failed {
+                ErofsBuildError::Cleanup {
+                    primary: Some(BuilderProcessFailure::Operation),
+                    reap_failed: false,
+                    scratch_failed: true,
+                }
+            } else {
+                ErofsBuildError::Operation
+            }
+        })?;
         let scratch_fd = scratch.root.as_raw_fd();
         let output_fd = output.as_raw_fd();
         let program = format!("/proc/self/fd/{}", self.executable.as_raw_fd());
@@ -265,27 +296,19 @@ impl TrustedErofsBuilder {
                 Ok(())
             });
         }
-        let mut child = ReapedChild(Some(
-            command.spawn().map_err(|_| ErofsBuildError::Operation)?,
-        ));
-        loop {
-            if stopped() {
-                child.stop()?;
-                return Err(ErofsBuildError::Cancelled);
-            }
-            match child.0.as_mut().expect("owned child").try_wait() {
-                Ok(Some(status)) => {
-                    child.0.take();
-                    if !status.success() {
-                        return Err(ErofsBuildError::ChildFailed);
-                    }
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-                Err(_) => return Err(ErofsBuildError::Operation),
-            }
+        let mut child = ReapedChild(None);
+        let result = child.run(&mut command, &stopped);
+        let reap_failed = child.stop().is_err();
+        drop(child);
+        let scratch_failed = scratch.cleanup().is_err();
+        if reap_failed || scratch_failed {
+            return Err(ErofsBuildError::Cleanup {
+                primary: result.err(),
+                reap_failed,
+                scratch_failed,
+            });
         }
-        scratch.cleanup().map_err(|_| ErofsBuildError::Operation)?;
+        result?;
         check_cancel(&stopped)?;
         // Child writers have exited and been reaped. Seal the same data-only
         // inode, then sample size and read it; no mutable output is published.
@@ -431,18 +454,61 @@ fn static_native_tool(bytes: &[u8]) -> bool {
 }
 struct ReapedChild(Option<Child>);
 impl ReapedChild {
-    fn stop(&mut self) -> Result<(), ErofsBuildError> {
-        if let Some(mut child) = self.0.take() {
-            // The profile uses a static single-worker binary, without helpers.
-            // Kill its private group as well, then wait for the direct child.
-            // SAFETY: a negative pid addresses the child-created process group.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
+    fn run(
+        &mut self,
+        command: &mut Command,
+        stopped: &impl Fn() -> bool,
+    ) -> Result<(), BuilderProcessFailure> {
+        self.0 = Some(
+            command
+                .spawn()
+                .map_err(|_| BuilderProcessFailure::Operation)?,
+        );
+        loop {
+            if stopped() {
+                return Err(BuilderProcessFailure::Cancelled);
             }
-            let _ = child.kill();
-            child.wait().map_err(|_| ErofsBuildError::Operation)?;
+            match self.0.as_mut().expect("owned child").try_wait() {
+                Ok(Some(status)) => {
+                    self.0.take();
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(BuilderProcessFailure::ChildFailed)
+                    };
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(BuilderProcessFailure::Operation),
+            }
         }
-        Ok(())
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        let Some(child) = self.0.as_mut() else {
+            return Ok(());
+        };
+        // Only signal an unreaped child we still own. ECHILD ends ownership
+        // even on the fallback path; its former PID may have been reused.
+        let result = match child.try_wait() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => {
+                // SAFETY: the child creates its private process group before exec.
+                if unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) } < 0 {
+                    child.kill()?;
+                }
+                child.wait().map(|_| ())
+            }
+            Err(error) => Err(error),
+        };
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD))
+        {
+            self.0.take();
+        }
+        result
     }
 }
 impl Drop for ReapedChild {
