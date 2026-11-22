@@ -1,13 +1,13 @@
-use std::env;
+use std::{env, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use const_format::concatcp;
-use google_cloud_auth::credentials::service_account;
+use google_cloud_auth::credentials::{Credentials, service_account};
 use google_cloud_kms_v1::client::KeyManagementService;
 use tokio::fs;
 use tracing::info;
 
-use super::credential::parse_credential;
+use super::credential::{ServiceAccountKey, parse_credential};
 use crate::plugins::_IN_GUEST_DEFAULT_KEY_PATH;
 use crate::{Annotations, Decrypter, Error, ProviderSettings, Result};
 
@@ -18,12 +18,35 @@ mod attempt;
 const GCP_IN_GUEST_DEFAULT_KEY_PATH: &str = concatcp!(_IN_GUEST_DEFAULT_KEY_PATH, "/gcp");
 const GCP_CREDENTIAL_FILE_NAME: &str = "credential.json";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GcpKmsClient {
-    service_account_key: serde_json::Value,
+    credential: Credential,
+}
+
+#[derive(Clone)]
+enum Credential {
+    Parsed(Arc<ServiceAccountKey>),
+    #[cfg(feature = "launch-credential-gcp")]
+    Attempt(Credentials),
+}
+
+impl fmt::Debug for GcpKmsClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GcpKmsClient").finish_non_exhaustive()
+    }
 }
 
 impl GcpKmsClient {
+    fn credentials(
+        &self,
+    ) -> std::result::Result<Credentials, google_cloud_auth::build_errors::Error> {
+        match &self.credential {
+            Credential::Parsed(key) => service_account::Builder::new(key.0.clone()).build(),
+            #[cfg(feature = "launch-credential-gcp")]
+            Credential::Attempt(credentials) => Ok(credentials.clone()),
+        }
+    }
+
     /// Parse an explicit, bounded service-account credential without reading
     /// files or environment variables. No OAuth or Cloud KMS request occurs.
     /// This strict profile pins the standard Google token endpoint and the
@@ -46,26 +69,22 @@ impl GcpKmsClient {
         }
         let contents = std::str::from_utf8(bytes).map_err(|_| rejected())?;
         let service_account_key = parse_credential(contents).map_err(|_| rejected())?;
-        if service_account_key
-            .get("project_id")
-            .and_then(serde_json::Value::as_str)
-            != Some(expected_project)
-            || service_account_key
+        let fields = &service_account_key.0;
+        if fields.get("project_id").and_then(serde_json::Value::as_str) != Some(expected_project)
+            || fields
                 .get("client_email")
                 .and_then(serde_json::Value::as_str)
                 != Some(expected_email)
-            || service_account_key
-                .get("token_uri")
-                .and_then(serde_json::Value::as_str)
+            || fields.get("token_uri").and_then(serde_json::Value::as_str)
                 != Some("https://oauth2.googleapis.com/token")
-            || service_account_key
+            || fields
                 .get("universe_domain")
                 .is_some_and(|value| value.as_str() != Some("googleapis.com"))
         {
             return Err(rejected());
         }
         Ok(Self {
-            service_account_key,
+            credential: Credential::Parsed(Arc::new(service_account_key)),
         })
     }
 
@@ -75,16 +94,17 @@ impl GcpKmsClient {
         info!("GCP_IN_GUEST_KEY_PATH = {key_path}");
 
         let credential_path = format!("{key_path}/{GCP_CREDENTIAL_FILE_NAME}");
-        let contents = fs::read_to_string(&credential_path).await.map_err(|e| {
-            Error::GcpKmsError(format!(
-                "read credential file {credential_path} failed: {e:?}"
-            ))
-        })?;
+        let contents =
+            zeroize::Zeroizing::new(fs::read_to_string(&credential_path).await.map_err(|e| {
+                Error::GcpKmsError(format!(
+                    "read credential file {credential_path} failed: {e:?}"
+                ))
+            })?);
         let service_account_key = parse_credential(&contents)
             .map_err(|e| Error::GcpKmsError(format!("parse credential failed: {e:?}")))?;
 
         Ok(Self {
-            service_account_key,
+            credential: Credential::Parsed(Arc::new(service_account_key)),
         })
     }
 
@@ -118,6 +138,8 @@ mod memory_credential_tests {
         )
         .unwrap();
         assert!(client.export_provider_settings().unwrap().is_empty());
+        assert_eq!(format!("{client:?}"), "GcpKmsClient { .. }");
+        assert_eq!(format!("{:?}", client.clone()), "GcpKmsClient { .. }");
     }
 
     #[test]
@@ -182,8 +204,8 @@ impl Decrypter for GcpKmsClient {
         key_id: &str,
         _crypto_context: &Annotations,
     ) -> Result<Vec<u8>> {
-        let credentials = service_account::Builder::new(self.service_account_key.clone())
-            .build()
+        let credentials = self
+            .credentials()
             .map_err(|e| Error::GcpKmsError(format!("build credentials failed: {e:?}")))?;
 
         let client = KeyManagementService::builder()

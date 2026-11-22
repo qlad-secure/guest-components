@@ -24,6 +24,7 @@ aws = []
 azure = []
 
 [dependencies]
+zeroize = "1.8.2"
 async-trait = "=0.1.89"
 const_format = "=0.2.36"
 google-cloud-auth = { version = "=1.16.0", default-features = false }

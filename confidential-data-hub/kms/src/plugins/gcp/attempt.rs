@@ -1,7 +1,6 @@
 //! Fixed GCP-v2 SDK policy. No endpoint, retry or timeout is caller selected.
-use super::GcpKmsClient;
+use super::{Credential, GcpKmsClient};
 use crate::{Error, Result};
-use google_cloud_auth::credentials::service_account;
 use google_cloud_gax::{options::RequestOptionsBuilder, retry_policy::NeverRetry};
 use google_cloud_kms_v1::client::KeyManagementService;
 use std::{future::Future, time::Duration};
@@ -9,6 +8,16 @@ use std::{future::Future, time::Duration};
 const DEADLINE: Duration = Duration::from_secs(30);
 
 impl GcpKmsClient {
+    fn attempt_credentials(&mut self) -> Result<google_cloud_auth::credentials::Credentials> {
+        if let Credential::Attempt(credentials) = &self.credential {
+            return Ok(credentials.clone());
+        }
+        let credentials = self.credentials().map_err(|_| rejected())?;
+        // Drop the parsed CDH key once this attempt owns its SDK handle.
+        self.credential = Credential::Attempt(credentials.clone());
+        Ok(credentials)
+    }
+
     /// One owned SDK future, with no GAX retry. The deadline includes credential
     /// construction, client construction, authentication and request completion.
     /// Cancellation cannot establish the remote outcome.
@@ -18,9 +27,7 @@ impl GcpKmsClient {
         key: &str,
     ) -> Result<Vec<u8>> {
         bounded(async {
-            let credentials = service_account::Builder::new(self.service_account_key.clone())
-                .build()
-                .map_err(|_| rejected())?;
+            let credentials = self.attempt_credentials()?;
             let client = KeyManagementService::builder()
                 .with_credentials(credentials)
                 .build()
@@ -67,6 +74,34 @@ mod tests {
         net::TcpListener,
         sync::oneshot,
     };
+
+    #[tokio::test]
+    async fn two_operations_release_the_parsed_key_and_keep_attempts_separate() {
+        let make = |id: &str| {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "type":"service_account","project_id":"project","client_email":"test@example.invalid",
+                "private_key":"synthetic-non-signing-key","private_key_id":id,
+                "token_uri":"https://oauth2.googleapis.com/token"
+            })).unwrap();
+            GcpKmsClient::from_credential_bytes(&bytes, "project", "test@example.invalid").unwrap()
+        };
+        let parsed = |client: &GcpKmsClient| match &client.credential {
+            Credential::Parsed(key) => std::sync::Arc::downgrade(key),
+            _ => panic!("expected a fresh attempt"),
+        };
+        let mut one = make("one");
+        let mut two = make("two");
+        let first = parsed(&one);
+        let second = parsed(&two);
+        for _ in 0..2 {
+            one.attempt_credentials().unwrap();
+            assert!(first.upgrade().is_none());
+            assert!(second.upgrade().is_some());
+            assert_eq!(format!("{one:?}"), "GcpKmsClient { .. }");
+        }
+        two.attempt_credentials().unwrap();
+        assert!(second.upgrade().is_none());
+    }
 
     #[tokio::test]
     async fn actual_sdk_request_overrides_retrying_client_and_sends_one_503_request() {

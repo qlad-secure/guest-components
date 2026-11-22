@@ -4818,6 +4818,7 @@ dependencies = [
  "tonic-build",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]
