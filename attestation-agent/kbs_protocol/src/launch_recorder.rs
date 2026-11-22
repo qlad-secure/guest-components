@@ -38,6 +38,8 @@ pub enum RecorderError {
     InvalidConfig,
     Crypto,
     AttesterUnavailable,
+    #[cfg(feature = "launch-recorder-gcp-tdx")]
+    ReportCleanup(attester::gcp_execution_quote::ReportCleanupError),
     InitDataMismatch,
     AttestationFailed,
     InvalidEvidence,

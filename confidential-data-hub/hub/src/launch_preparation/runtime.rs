@@ -67,9 +67,9 @@ pub use gcp::*;
 pub use mounted::{MountedRuntimeAttempt, MountedRuntimeAttemptConfig, MountedRuntimeSummary};
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    sync::{oneshot, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
-    time::{Instant, timeout_at},
+    time::{timeout_at, Instant},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,8 +80,9 @@ pub enum RuntimeError {
     AdmissionRejected,
     CredentialRejected,
     PreparationRejected,
+    Filesystem(super::PreparationError),
     #[cfg(feature = "launch-preparation-executable")]
-    ExecutableRejected,
+    ExecutableRejected(image_rs::preparation::rootfs_staging::StagedExecutableError),
     #[cfg(feature = "launch-preparation-erofs")]
     BackingRejected,
     #[cfg(feature = "launch-preparation-mount")]
@@ -96,13 +97,14 @@ impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidConfiguration => "preparation runtime configuration rejected",
+            Self::Filesystem(error) => return error.fmt(f),
             Self::Busy => "preparation runtime capacity exhausted",
             Self::TooLarge => "preparation runtime input exceeds configured bounds",
             Self::AdmissionRejected => "preparation runtime admission rejected",
             Self::CredentialRejected => "preparation runtime credential rejected",
             Self::PreparationRejected => "preparation runtime content or staging rejected",
             #[cfg(feature = "launch-preparation-executable")]
-            Self::ExecutableRejected => "preparation runtime spec or executable rejected",
+            Self::ExecutableRejected(reason) => return reason.fmt(f),
             #[cfg(feature = "launch-preparation-erofs")]
             Self::BackingRejected => "preparation runtime EROFS backing rejected",
             #[cfg(feature = "launch-preparation-mount")]
@@ -227,6 +229,8 @@ impl RuntimeFactory {
             worker: None,
             #[cfg(test)]
             stage_barrier: None,
+            #[cfg(all(test, feature = "launch-preparation-executable"))]
+            before_snapshot: None,
             #[cfg(all(test, feature = "launch-preparation-offer"))]
             offer_barrier: None,
         })
@@ -425,7 +429,6 @@ impl ActorSnapshot {
                 workflow
                     .attempt
                     .check_staged_executable(&required.spec, required.limits)
-                    .map_err(|_| RuntimeError::ExecutableRejected)
             })
             .transpose()?;
         let staging = RuntimePreparationSummary::capture(&workflow.attempt)?;
@@ -443,7 +446,15 @@ impl ActorSnapshot {
                                 Err(std::sync::mpsc::TryRecvError::Empty)
                             )
                     })
-                    .map_err(|_| RuntimeError::BackingRejected)
+                    .map_err(|e| match e {
+                        super::PreparationError::BuilderFailure(
+                            image_rs::preparation::erofs_builder::ErofsBuildError::Cleanup {
+                                ..
+                            }
+                            | image_rs::preparation::erofs_builder::ErofsBuildError::ChildFailed,
+                        ) => RuntimeError::Filesystem(e),
+                        _ => RuntimeError::BackingRejected,
+                    })
             })
             .transpose()?;
         #[cfg(feature = "launch-preparation-mount")]
@@ -499,6 +510,8 @@ pub struct RuntimeAttempt {
     worker: Option<JoinHandle<()>>,
     #[cfg(test)]
     stage_barrier: Option<StageBarrier>,
+    #[cfg(all(test, feature = "launch-preparation-executable"))]
+    before_snapshot: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(all(test, feature = "launch-preparation-offer"))]
     offer_barrier: Option<StageBarrier>,
 }
@@ -695,14 +708,25 @@ impl RuntimeAttempt {
         let (keepalive, close) = std::sync::mpsc::sync_channel(1);
         #[cfg(test)]
         let stage_barrier = self.stage_barrier.take();
+        #[cfg(all(test, feature = "launch-preparation-executable"))]
+        let before_snapshot = self.before_snapshot.take();
         #[cfg(all(test, feature = "launch-preparation-offer"))]
         let offer_barrier = self.offer_barrier.take();
         self.worker = Some(tokio::task::spawn_blocking(move || {
             let staged = workflow
                 .attempt
                 .stage_rootfs()
-                .map_err(|_| RuntimeError::PreparationRejected)
-                .and_then(|_| ActorSnapshot::capture(&mut workflow, deadline, &close));
+                .map_err(|e| match e {
+                    super::PreparationError::StagingFailure(_) => RuntimeError::Filesystem(e),
+                    _ => RuntimeError::PreparationRejected,
+                })
+                .and_then(|_| {
+                    #[cfg(all(test, feature = "launch-preparation-executable"))]
+                    if let Some(before_snapshot) = before_snapshot {
+                        before_snapshot();
+                    }
+                    ActorSnapshot::capture(&mut workflow, deadline, &close)
+                });
             let successful = staged.is_ok();
             #[cfg(test)]
             if let Some(barrier) = stage_barrier {
@@ -766,6 +790,13 @@ impl RuntimeAttempt {
         joined.map_err(|_| RuntimeError::WorkerUnavailable)?;
         check_deadline(deadline)?;
         outcome
+    }
+
+    /// Timing out retains the join handle and the running worker's capacity.
+    pub async fn cancel_and_wait_until(&mut self, deadline: Instant) -> Result<(), RuntimeError> {
+        timeout_at(deadline, self.cancel_and_wait())
+            .await
+            .map_err(|_| RuntimeError::Deadline)?
     }
 
     /// Close any retained actor and wait for actual blocking cleanup. No new

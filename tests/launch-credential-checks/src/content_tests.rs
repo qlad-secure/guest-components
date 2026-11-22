@@ -561,6 +561,10 @@ impl StagingFixtureParent {
     pub(crate) fn capability(&self) -> PrivateStagingParent {
         PrivateStagingParent::new(std::fs::File::open(&self.0).unwrap()).unwrap()
     }
+    #[cfg(feature = "launch-preparation-executable")]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
     pub(crate) fn children(&self) -> usize {
         std::fs::read_dir(&self.0).unwrap().count()
     }

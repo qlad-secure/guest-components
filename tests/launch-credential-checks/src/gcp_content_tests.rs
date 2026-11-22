@@ -729,6 +729,51 @@ async fn staging_without_content_or_constructor_provisioning_fails_closed() {
 }
 
 #[tokio::test]
+async fn applied_entry_budget_stops_before_the_next_layer_unwrap() {
+    let fixture = ContentFixture::new(3, false); // Each layer overwrites the same file.
+    for budget in [1, 3] {
+        let parent = StagingFixtureParent::new();
+        let mut limits = staging_limits();
+        limits.applied_entries = budget;
+        let mut attempt = fixture
+            .attempt_with_staging(content_limits(), Some((parent.capability(), limits)))
+            .await;
+        attempt
+            .verify_image_signature(fixture.verifier(), &fixture.payload, &fixture.signature)
+            .unwrap();
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let result = attempt
+            .prepare_layers_fixture(&fixture.blobs(), fixture.replies(), trace.clone())
+            .await;
+        let indices: Vec<_> = trace
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .map(|call| call.0)
+            .collect();
+        assert_eq!(parent.children(), 0);
+        if budget == 1 {
+            assert_eq!(result, Err(PreparationError::TooLarge));
+            assert_eq!(indices, [0, 1]);
+            assert_eq!(attempt.stage_rootfs(), Err(PreparationError::Unavailable));
+            assert!(attempt.content_summary().is_err());
+            assert!(attempt.rootfs_staging_summary().is_err());
+        } else {
+            assert_eq!(result, Ok(ContentBinding::FirstChecked));
+            assert_eq!(indices, [0, 1, 2]);
+            assert_eq!(attempt.stage_rootfs(), Ok(ContentBinding::FirstChecked));
+            assert_eq!(
+                attempt.rootfs_staging_summary().unwrap().applied_entries(),
+                3
+            );
+        }
+        drop(attempt);
+        assert_eq!(parent.children(), 0);
+    }
+}
+
+#[tokio::test]
 async fn staging_work_budget_failure_and_drop_cleanup_never_publish_a_lease() {
     let fixture = ContentFixture::new(2, false);
     let parent = StagingFixtureParent::new();

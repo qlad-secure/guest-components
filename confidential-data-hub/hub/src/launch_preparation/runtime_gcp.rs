@@ -145,18 +145,101 @@ impl RuntimeFactory {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GcpCredentialError {
+    Admission,
+    Request,
+    Http(execution_proof_client::ClientError),
+    Deadline,
+}
+
 impl RuntimeAttempt {
-    /// Request only this pending recorder's pinned aggregate credential. The
-    /// owned preparation gate still checks admission before JWE consumption.
-    pub fn gcp_credential_request(&self, aggregate: &[u8]) -> Result<Vec<u8>, RuntimeError> {
+    /// Authenticate the receipt on this owner before the first KBS request.
+    /// Polling borrows the gate. Only preparation transfers its accepted context.
+    pub(crate) async fn gcp_credential_response(
+        &self,
+        grant: &[u8],
+        aggregate: &[u8],
+        receipt: &[u8],
+        deadline: Instant,
+        mut post: impl AsyncFnMut(&[u8]) -> Result<(u16, Vec<u8>), execution_proof_client::ClientError>,
+    ) -> Result<Vec<u8>, GcpCredentialError> {
+        use GcpCredentialError::{Admission, Deadline, Http, Request};
+        use execution_proof_client::{
+            ClientError,
+            gcp::{
+                CREDENTIAL_PURPOSE, GcpCredentialPendingV2, GcpCredentialResponseV2,
+                check_wire_domain,
+            },
+        };
+
         let RuntimeState::Pending(pending) = &self.state else {
-            return Err(RuntimeError::Unavailable);
+            return Err(Request);
         };
-        let RuntimeAdmission::Gcp { recorder, .. } = &pending.admission else {
-            return Err(RuntimeError::Unavailable);
+        let RuntimeAdmission::Gcp { gate, recorder, .. } = &pending.admission else {
+            return Err(Request);
         };
-        recorder.credential_request(aggregate).map_err(|_| RuntimeError::CredentialRejected)
+        gate.verify_bundle(grant, aggregate, receipt)
+            .map_err(|_| Admission)?;
+        let request = recorder
+            .credential_request(aggregate)
+            .map_err(|_| Request)?;
+        let binding = recorder
+            .boot_binding()
+            .digest_sha384()
+            .map_err(|_| Request)?;
+        timeout_at(deadline, async {
+            let mut retried_delivery = false;
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(Deadline);
+                }
+                let response = post(&request).await;
+                if Instant::now() >= deadline {
+                    return Err(Deadline);
+                }
+                let (status, body) = match response {
+                    Ok((503, _)) | Err(ClientError::Transport) if !retried_delivery => {
+                        retried_delivery = true;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    result => result.map_err(Http)?,
+                };
+                if body.len() > MAX_CREDENTIAL_RESPONSE_BYTES {
+                    return Err(Http(ClientError::TooLarge));
+                }
+                let (version, purpose, boot_binding) = match status {
+                    202 => {
+                        let r: GcpCredentialPendingV2 = serde_json::from_slice(&body)
+                            .map_err(|_| Http(ClientError::Malformed))?;
+                        (r.version, r.purpose, r.boot_binding_sha384)
+                    }
+                    200 => {
+                        let r: GcpCredentialResponseV2 = serde_json::from_slice(&body)
+                            .map_err(|_| Http(ClientError::Malformed))?;
+                        (r.version, r.purpose, r.boot_binding_sha384)
+                    }
+                    _ => return Err(Http(ClientError::HttpStatus)),
+                };
+                check_wire_domain(
+                    version,
+                    &purpose,
+                    &boot_binding,
+                    CREDENTIAL_PURPOSE,
+                    &binding,
+                )
+                .map_err(Http)?;
+                if status == 200 {
+                    return Ok(body);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .map_err(|_| Deadline)?
     }
+
     /// Signs the authority request with the pending factory-owned nonce and
     /// pinned policy. A caller cannot select another nonce, audience or policy.
     /// Available only before this owner consumes admission/credential state.

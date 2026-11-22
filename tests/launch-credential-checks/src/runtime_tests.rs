@@ -708,6 +708,13 @@ async fn cancelled_running_stage_keeps_capacity_and_tree_until_actual_worker_cle
     tokio::select! { result = &mut preparation => panic!("stage escaped barrier: {result:?}"), result = staged => result.unwrap() }
     assert_eq!(parent.children(), 1);
     drop(preparation);
+    assert_eq!(
+        attempt
+            .cancel_and_wait_until(tokio::time::Instant::now() + Duration::from_millis(20))
+            .await,
+        Err(RuntimeError::Deadline)
+    );
+    assert_eq!(parent.children(), 1);
     let (config, recorder, _) = inputs(&image, &parent, signature.clone()).await;
     assert!(matches!(
         factory.begin_attempt(config, recorder),
@@ -756,7 +763,7 @@ mod checked {
         static_elf::StaticElfLimits,
     };
 
-    fn spec_value(cwd: &str) -> serde_json::Value {
+    pub(super) fn spec_value(cwd: &str) -> serde_json::Value {
         json!({
             "ociVersion":"1.2.1", "root":{"path":"rootfs","readonly":true},
             "process":{
@@ -775,7 +782,7 @@ mod checked {
     fn spec(cwd: &str) -> Vec<u8> {
         serde_json::to_vec(&spec_value(cwd)).unwrap()
     }
-    fn spec_policy() -> EffectiveSpecPolicy {
+    pub(super) fn spec_policy() -> EffectiveSpecPolicy {
         EffectiveSpecPolicy {
             uid: 1000,
             gid: 1000,
@@ -795,7 +802,7 @@ mod checked {
             json_depth: 16,
         }
     }
-    fn elf_limits() -> StaticElfLimits {
+    pub(super) fn elf_limits() -> StaticElfLimits {
         StaticElfLimits {
             file_bytes: 4096,
             program_headers: 16,
@@ -970,8 +977,17 @@ mod checked {
     }
 
     #[tokio::test]
-    async fn checked_runtime_invalid_elf_cwd_and_permissions_are_terminal_after_staging() {
-        for case in ["elf", "cwd", "cwd-file", "entry", "permissions"] {
+    async fn checked_runtime_reports_executable_failures_and_keeps_attempt_terminal() {
+        use image_rs::preparation::rootfs_staging::StagedExecutableError;
+        for (case, reason) in [
+            ("elf", StagedExecutableError::ElfRejected),
+            ("cwd", StagedExecutableError::MissingNode),
+            ("cwd-file", StagedExecutableError::FileOperation),
+            ("entry", StagedExecutableError::MissingNode),
+            ("permissions", StagedExecutableError::PermissionDenied),
+            ("payload", StagedExecutableError::ContentMismatch),
+            ("inode", StagedExecutableError::IdentityMismatch),
+        ] {
             let server = Server::new();
             let executable = if case == "elf" {
                 b"payload".to_vec()
@@ -1004,13 +1020,33 @@ mod checked {
             )
             .await;
             let mut attempt = factory.begin_checked_attempt(config, recorder).unwrap();
+            if matches!(case, "payload" | "inode") {
+                let parent_path = parent.path().to_owned();
+                attempt.before_snapshot(move || {
+                    use std::os::unix::fs::FileExt;
+                    let tree = std::fs::read_dir(parent_path)
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                    let app = tree.path().join("app");
+                    if case == "payload" {
+                        let file = std::fs::OpenOptions::new().write(true).open(app).unwrap();
+                        file.write_all_at(&[1], 400).unwrap();
+                    } else {
+                        let replacement = tree.path().join("replacement");
+                        std::fs::copy(&app, &replacement).unwrap();
+                        std::fs::rename(replacement, app).unwrap();
+                    }
+                });
+            }
             let delivery = signer.delivery(attempt.challenge_nonce());
             let trace = Arc::new(Mutex::new(Trace::default()));
             assert_eq!(
                 attempt
                     .prepare_fixture(delivery.borrowed(), image.replies(), trace.clone())
                     .await,
-                Err(RuntimeError::ExecutableRejected),
+                Err(RuntimeError::ExecutableRejected(reason)),
                 "{case}"
             );
             assert!(attempt.summary().is_err());
@@ -1103,8 +1139,9 @@ mod checked {
         mod offer_tests {
             include!("runtime_offer_tests.rs");
         }
+        use crate::launch_preparation::PreparationError;
         use image_rs::preparation::{
-            erofs_builder::{ErofsBuildLimits, TrustedErofsBuilder},
+            erofs_builder::{ErofsBuildError, ErofsBuildLimits, TrustedErofsBuilder},
             rootfs_staging::BuilderInputLimits,
         };
         use std::{fs::File, path::PathBuf};
@@ -1211,7 +1248,9 @@ mod checked {
                 attempt
                     .prepare_fixture(delivery.borrowed(), image.replies(), trace.clone())
                     .await,
-                Err(RuntimeError::BackingRejected)
+                Err(RuntimeError::Filesystem(PreparationError::BuilderFailure(
+                    ErofsBuildError::ChildFailed,
+                )))
             );
             assert!(attempt.summary().is_err());
             let requests = server.requests();

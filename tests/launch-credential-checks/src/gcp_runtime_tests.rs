@@ -3,13 +3,13 @@
 //! are private fixtures. These tests cannot qualify a deployed producer.
 use super::*;
 use crate::gcp_launch_recorder::{
-    test_support::{fixture_jwe as gcp_fixture_jwe, Fixture as GcpFixture},
     GcpLaunchRecorder,
+    test_support::{Fixture as GcpFixture, fixture_jwe as gcp_fixture_jwe},
 };
 use execution_proof_contract::{
     admission::gcp::policy_admission_context_gcp,
     gcp_policy_receipt::{
-        verify_policy_aggregate as verify_gcp_aggregate, VerifiedGcpPolicyAggregate,
+        VerifiedGcpPolicyAggregate, verify_policy_aggregate as verify_gcp_aggregate,
     },
 };
 
@@ -66,8 +66,17 @@ async fn inputs(
     parent: &StagingFixtureParent,
     signature_artifact_sha256: String,
 ) -> (GcpRuntimeAttemptConfig, GcpLaunchRecorder, GcpReceiptSigner) {
-    let mut fixture =
+    let fixture =
         GcpFixture::ready_with_image_policy(hash256(&image.manifest), hash384(&image.policy)).await;
+    inputs_from_fixture(image, parent, signature_artifact_sha256, fixture)
+}
+
+fn inputs_from_fixture(
+    image: &ContentFixture,
+    parent: &StagingFixtureParent,
+    signature_artifact_sha256: String,
+    mut fixture: GcpFixture,
+) -> (GcpRuntimeAttemptConfig, GcpLaunchRecorder, GcpReceiptSigner) {
     let aggregate_wire = fixture.pin_and_sign();
     let admission = fixture.admission_config(fixture.expectations());
     let raw = fixture.raw_grant();
@@ -125,6 +134,187 @@ async fn inputs(
     (config, fixture.recorder, signer)
 }
 
+#[cfg(feature = "launch-preparation-executable")]
+#[tokio::test]
+async fn reformatted_spec_releases_the_single_permit_without_registry_io() {
+    use image_rs::preparation::launch_spec::GCP_SPEC_LIMITS;
+
+    let server = Server::new();
+    let image = ContentFixture::new_for_repository(1, false, &server.repository());
+    let signature = server.image(&image);
+    let parent = StagingFixtureParent::new();
+    let factory = RuntimeFactory::new(server.client(), 1, Duration::from_secs(10)).unwrap();
+    let spec = checked::spec_value("/");
+    let signed_bytes = serde_json::to_vec(&spec).unwrap();
+    for (raw, valid) in [
+        (serde_json::to_vec_pretty(&spec).unwrap(), false),
+        (signed_bytes.clone(), true),
+    ] {
+        let fixture = GcpFixture::ready_with_effective_spec(
+            hash256(&image.manifest),
+            hash384(&image.policy),
+            hash384(&signed_bytes),
+        )
+        .await;
+        let (base, recorder, _) =
+            inputs_from_fixture(&image, &parent, signature.clone(), fixture);
+        let result = factory.begin_gcp_checked_attempt(
+            GcpCheckedRuntimeAttemptConfig {
+                base,
+                effective_spec: raw,
+                spec_policy: checked::spec_policy(),
+                spec_limits: GCP_SPEC_LIMITS,
+                executable_limits: checked::elf_limits(),
+            },
+            recorder,
+        );
+        if valid {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(RuntimeError::InvalidConfiguration)));
+        }
+        assert!(server.requests().is_empty());
+    }
+}
+
+#[cfg(feature = "launch-preparation-executable")]
+#[tokio::test]
+async fn signed_gcp_candidate_boundaries_match_the_checked_attempt() {
+    use execution_proof_contract::gcp_startup::{
+        GcpAttemptPlanV1, PLAN_PURPOSE, verify_attempt_plan,
+    };
+    use image_rs::preparation::launch_spec::{BoundEffectiveSpec, GCP_SPEC_LIMITS};
+
+    let server = Server::new();
+    let image = ContentFixture::new_for_repository(1, false, &server.repository());
+    let signature = server.image(&image);
+    let parent = StagingFixtureParent::new();
+    let factory = RuntimeFactory::new(server.client(), 1, Duration::from_secs(10)).unwrap();
+    let mut cases = Vec::new();
+    for field in [
+        "argv",
+        "env",
+        "string",
+        "total",
+        "path_bytes",
+        "path_components",
+    ] {
+        for extra in [0, 1] {
+            let mut candidate = checked::spec_value("/");
+            let process = &mut candidate["process"];
+            match field {
+                "argv" => process["args"] = json!([vec!["/app"], vec!["x"; 31 + extra]].concat()),
+                "env" => {
+                    let mut env = vec![String::from("HOME=/")];
+                    env.extend((1..64 + extra).map(|i| format!("VAR{i}=v")));
+                    process["env"] = json!(env);
+                }
+                "string" => process["args"] = json!(["/app", "x".repeat(4096 + extra)]),
+                "total" => {
+                    // /app, HOME=/ and / consume 14 bytes with their terminators.
+                    let mut args = vec![String::from("/app")];
+                    args.extend(vec!["x".repeat(4095); 7]);
+                    args.push("x".repeat(4081 + extra));
+                    process["args"] = json!(args);
+                }
+                "path_bytes" => process["cwd"] = json!(format!("/a/{}", "b".repeat(253 + extra))),
+                "path_components" => process["cwd"] = json!("/d".repeat(32 + extra)),
+                _ => unreachable!(),
+            }
+            let raw = serde_json::to_vec(&candidate).unwrap();
+            let fixture = GcpFixture::ready_with_effective_spec(
+                hash256(&image.manifest),
+                hash384(&image.policy),
+                hash384(&raw),
+            )
+            .await;
+            let (base, recorder, signer) =
+                inputs_from_fixture(&image, &parent, signature.clone(), fixture);
+            let boot = &base.admission.aggregate.boot_binding;
+            let plan = GcpAttemptPlanV1 {
+                version: 1,
+                purpose: PLAN_PURPOSE.into(),
+                authority: signer.grant.binding().authority.clone(),
+                boot_binding: boot.clone(),
+                grant_sha384: signer.grant.grant_digest().into(),
+                aggregate_sha384: signer.aggregate.digest_sha384().into(),
+                admission_policy_sha384: signer.policy.clone(),
+                container_id: "app".into(),
+                execution_audience: "test-rp".into(),
+                execution_nonce_hex: "11".repeat(32),
+                effective_spec_sha384: hash384(&raw),
+                trust_snapshot_sha384: "22".repeat(48),
+            };
+            let signed_plan = Signed {
+                signature: signer
+                    .authority
+                    .sign(&plan.signing_bytes().unwrap())
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+                statement: plan,
+            };
+            let plan = verify_attempt_plan(
+                &serde_json::to_vec(&signed_plan).unwrap(),
+                &base.admission.grant.authority_public_key,
+                &signer.grant,
+                &signer.aggregate,
+                boot,
+            )
+            .unwrap();
+            let from_plan = BoundEffectiveSpec::parse(
+                &raw,
+                &plan.effective_spec_sha384,
+                &checked::spec_policy(),
+                GCP_SPEC_LIMITS,
+            );
+            let from_grant = factory.begin_gcp_checked_attempt(
+                GcpCheckedRuntimeAttemptConfig {
+                    base,
+                    effective_spec: raw.clone(),
+                    spec_policy: checked::spec_policy(),
+                    spec_limits: GCP_SPEC_LIMITS,
+                    executable_limits: checked::elf_limits(),
+                },
+                recorder,
+            );
+            assert_eq!(from_plan.is_ok(), extra == 0, "plan {field} +{extra}");
+            assert_eq!(from_grant.is_ok(), extra == 0, "grant {field} +{extra}");
+            cases.push((
+                String::from_utf8(raw.clone()).unwrap(),
+                plan.effective_spec_sha384,
+                extra == 0,
+            ));
+            if let Ok(spec) = from_plan {
+                assert_eq!(spec.raw_bytes(), raw);
+            }
+        }
+    }
+    // Optionally replay the exact verified plan digests and candidate bytes
+    // against the independently compiled Kata guest entrypoint.
+    if let Some(test_binary) = std::env::var_os("KATA_GCP_SPEC_TEST") {
+        use std::process::{Command, Stdio};
+        let mut guest = Command::new(test_binary)
+            .args([
+                "--exact",
+                "gcp_startup::tests::replay_signed_candidate_boundaries",
+                "--ignored",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(guest.stdin.take().unwrap(), &cases).unwrap();
+        let output = guest.wait_with_output().unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && report.contains("1 passed"),
+            "{report}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn gcp_actor_binds_nonce_jwe_content_and_retains_one_use_state() {
     let server = Server::new();
@@ -150,7 +340,7 @@ async fn gcp_actor_binds_nonce_jwe_content_and_retains_one_use_state() {
     );
     assert_eq!(request.statement.audience, "recorder-fixture");
     assert_ne!(request.statement.audience, receipt.statement.audience);
-    assert!(attempt.gcp_credential_request(&delivery.aggregate).is_ok());
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(10);
     let mut wrong_aggregate = delivery.aggregate.clone();
     wrong_aggregate.push(b'X');
     assert_eq!(
@@ -158,8 +348,94 @@ async fn gcp_actor_binds_nonce_jwe_content_and_retains_one_use_state() {
         Err(RuntimeError::AdmissionRejected)
     );
     assert_eq!(
-        attempt.gcp_credential_request(&wrong_aggregate),
-        Err(RuntimeError::CredentialRejected)
+        attempt
+            .gcp_credential_response(
+                &delivery.grant,
+                &wrong_aggregate,
+                &delivery.receipt,
+                deadline(),
+                async |_| panic!("unexpected credential request")
+            )
+            .await,
+        Err(GcpCredentialError::Admission)
+    );
+    let ready: serde_json::Value = serde_json::from_slice(&delivery.credential).unwrap();
+    let pending = serde_json::to_vec(&json!({
+        "version": ready["version"], "purpose": ready["purpose"],
+        "boot_binding_sha384": ready["boot_binding_sha384"], "outcome": "pending"
+    }))
+    .unwrap();
+    for (status, body) in [(200, &pending), (202, &delivery.credential)] {
+        assert_eq!(
+            attempt
+                .gcp_credential_response(
+                    &delivery.grant,
+                    &delivery.aggregate,
+                    &delivery.receipt,
+                    deadline(),
+                    async |_| Ok((status, body.clone()))
+                )
+                .await,
+            Err(GcpCredentialError::Http(
+                execution_proof_client::ClientError::Malformed
+            ))
+        );
+    }
+    use execution_proof_client::ClientError;
+    for transient in [Err(ClientError::Transport), Ok((503, Vec::new()))] {
+        let mut replies = [
+            transient,
+            Ok((202, pending.clone())),
+            Ok((200, delivery.credential.clone())),
+        ]
+        .into_iter();
+        let mut requests = Vec::new();
+        let response = attempt
+            .gcp_credential_response(
+                &delivery.grant,
+                &delivery.aggregate,
+                &delivery.receipt,
+                deadline(),
+                async |request| {
+                    requests.push(request.to_vec());
+                    replies.next().expect("unexpected credential retry")
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(response, delivery.credential);
+    }
+    let mut replies = [
+        Err(ClientError::Transport),
+        Ok((202, pending)),
+        Ok((503, Vec::new())),
+    ]
+    .into_iter();
+    assert_eq!(
+        attempt
+            .gcp_credential_response(
+                &delivery.grant,
+                &delivery.aggregate,
+                &delivery.receipt,
+                deadline(),
+                async |_| replies.next().expect("retried a second transient failure")
+            )
+            .await,
+        Err(GcpCredentialError::Http(ClientError::HttpStatus))
+    );
+    assert_eq!(
+        attempt
+            .gcp_credential_response(
+                &delivery.grant,
+                &delivery.aggregate,
+                &delivery.receipt,
+                tokio::time::Instant::now(),
+                async |_| panic!("expired delivery was posted")
+            )
+            .await,
+        Err(GcpCredentialError::Deadline)
     );
     let trace = Arc::new(Mutex::new(Trace::default()));
     assert_eq!(
@@ -177,8 +453,16 @@ async fn gcp_actor_binds_nonce_jwe_content_and_retains_one_use_state() {
         Err(RuntimeError::Unavailable)
     );
     assert_eq!(
-        attempt.gcp_credential_request(&delivery.aggregate),
-        Err(RuntimeError::Unavailable)
+        attempt
+            .gcp_credential_response(
+                &delivery.grant,
+                &delivery.aggregate,
+                &delivery.receipt,
+                deadline(),
+                async |_| panic!("consumed attempt sent a credential request")
+            )
+            .await,
+        Err(GcpCredentialError::Request)
     );
     let requests = server.requests();
     assert_eq!(
@@ -235,9 +519,12 @@ async fn gcp_bad_nonce_or_credential_fail_closed_and_release_actor_capacity() {
     let signature = server.image(&image);
     let parent = StagingFixtureParent::new();
     let factory = RuntimeFactory::new(server.client(), 1, Duration::from_secs(10)).unwrap();
-    for changed in ["nonce", "credential"] {
-        let (config, recorder, signer) = inputs(&image, &parent, signature.clone()).await;
+    for changed in ["nonce", "signature", "audience", "credential"] {
+        let (config, recorder, mut signer) = inputs(&image, &parent, signature.clone()).await;
         let mut attempt = factory.begin_gcp_attempt(config, recorder).unwrap();
+        if changed == "audience" {
+            signer.audience = "another-receiver".into();
+        }
         let wrong_nonce = "01".repeat(32);
         let mut delivery = signer.delivery(if changed == "nonce" {
             &wrong_nonce
@@ -247,10 +534,28 @@ async fn gcp_bad_nonce_or_credential_fail_closed_and_release_actor_capacity() {
         if changed == "credential" {
             delivery.credential.push(b'X');
         }
-        let expected = if changed == "nonce" {
-            RuntimeError::AdmissionRejected
-        } else {
+        if changed == "signature" {
+            let mut receipt: Signed<AdmissionAuthorizationV1> =
+                serde_json::from_slice(&delivery.receipt).unwrap();
+            receipt.signature = "00".repeat(64);
+            delivery.receipt = serde_json::to_vec(&receipt).unwrap();
+        }
+        let expected = if changed == "credential" {
             RuntimeError::CredentialRejected
+        } else {
+            assert_eq!(
+                attempt
+                    .gcp_credential_response(
+                        &delivery.grant,
+                        &delivery.aggregate,
+                        &delivery.receipt,
+                        tokio::time::Instant::now() + Duration::from_secs(10),
+                        async |_| panic!("invalid admission sent a credential request")
+                    )
+                    .await,
+                Err(GcpCredentialError::Admission)
+            );
+            RuntimeError::AdmissionRejected
         };
         assert_eq!(
             attempt

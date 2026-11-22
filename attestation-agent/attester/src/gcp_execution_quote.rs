@@ -32,6 +32,40 @@ pub enum GcpExecutionQuoteError {
     #[error("GCP TDX evidence framing or provider state is invalid")]
     InvalidEvidence,
 }
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("GCP TDX report removal failed (errno {errno}, collection failure: {collection:?})")]
+pub struct ReportCleanupError {
+    pub collection: Option<GcpExecutionQuoteError>,
+    pub errno: i32,
+}
+
+impl ReportCleanupError {
+    /// Fixed public classes omit paths, evidence and platform errno values.
+    pub fn public_class(self) -> &'static str {
+        match self.collection {
+            None => "report_cleanup_failed",
+            Some(GcpExecutionQuoteError::Unavailable) => {
+                "attester_unavailable_report_cleanup_failed"
+            }
+            Some(GcpExecutionQuoteError::InvalidBinding) => {
+                "binding_mismatch_report_cleanup_failed"
+            }
+            Some(GcpExecutionQuoteError::InvalidEvidence) => {
+                "invalid_evidence_report_cleanup_failed"
+            }
+            Some(GcpExecutionQuoteError::Bounds) => "too_large_report_cleanup_failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum GcpQuoteCollectionError {
+    #[error(transparent)]
+    Collection(#[from] GcpExecutionQuoteError),
+    #[error(transparent)]
+    ReportCleanup(#[from] ReportCleanupError),
+}
+
 type Result<T> = std::result::Result<T, GcpExecutionQuoteError>;
 
 /// Public raw data only. There is no verified status or authorization token.
@@ -47,7 +81,7 @@ pub struct GcpRawExecutionEvidence {
 /// selection, sample fallback, caller paths or caller boot hashes are accepted.
 pub fn collect_gcp_tdx_execution_evidence(
     report_data: [u8; 64],
-) -> Result<GcpRawExecutionEvidence> {
+) -> std::result::Result<GcpRawExecutionEvidence, GcpQuoteCollectionError> {
     validate_binding(&report_data)?;
     let tables = open_absolute_directory(&[c"sys", c"firmware", c"acpi", c"tables"])?;
     let data = open_directory_at(&tables, c"data")?;
@@ -55,36 +89,42 @@ pub fn collect_gcp_tdx_execution_evidence(
     let capacity = descriptor_capacity(&table)?;
     let log = read_at(&data, c"CCEL", capacity)?;
     if log.len() != capacity {
-        return Err(GcpExecutionQuoteError::InvalidEvidence);
+        return Err(GcpExecutionQuoteError::InvalidEvidence.into());
     }
     let reports = open_absolute_directory(&[c"sys", c"kernel", c"config", c"tsm", c"report"])?;
-    let report = ReportDirectory::create(reports)?;
-    report.exact(c"provider", b"tdx_guest\n")?;
-    report.exact(c"generation", b"0\n")?;
-    let mut input = open_regular_at(&report.item, c"inblob", true)?;
-    // Configfs inblob is a single request write, not a retryable byte stream.
-    if input
-        .write(&report_data)
-        .map_err(|_| GcpExecutionQuoteError::Unavailable)?
-        != 64
-    {
-        return Err(GcpExecutionQuoteError::Unavailable);
-    }
-    drop(input);
-    let quote = read_at(&report.item, c"outblob", MAX_GCP_QUOTE_BYTES)?;
-    report.exact(c"generation", b"1\n")?;
-    report.exact(c"provider", b"tdx_guest\n")?;
-    check_quote_binding(&quote, &report_data)?;
-    // A changing boot log is not silently combined with another descriptor or
-    // quote snapshot. The independent verifier still checks all four RTMRs.
-    if read_at(&tables, c"CCEL", 56)? != table || read_at(&data, c"CCEL", capacity)? != log {
+    ReportItem::create(reports)?.with_directory(|report| {
+        exact(report, c"provider", b"tdx_guest\n")?;
+        exact(report, c"generation", b"0\n")?;
+        let mut input = open_regular_at(report, c"inblob", true)?;
+        // Configfs inblob is a single request write, not a retryable byte stream.
+        if input
+            .write(&report_data)
+            .map_err(|_| GcpExecutionQuoteError::Unavailable)?
+            != 64
+        {
+            return Err(GcpExecutionQuoteError::Unavailable);
+        }
+        drop(input);
+        let quote = read_at(report, c"outblob", MAX_GCP_QUOTE_BYTES)?;
+        exact(report, c"generation", b"1\n")?;
+        exact(report, c"provider", b"tdx_guest\n")?;
+        check_quote_binding(&quote, &report_data)?;
+        // A changing boot log is not silently combined with another descriptor or
+        // quote snapshot. The independent verifier still checks all four RTMRs.
+        recheck_ccel(&tables, &data, &table, &log)?;
+        Ok(GcpRawExecutionEvidence {
+            tdx_quote: quote,
+            ccel_table: table,
+            ccel_log: log,
+        })
+    })
+}
+
+fn recheck_ccel(tables: &File, data: &File, table: &[u8], log: &[u8]) -> Result<()> {
+    if read_at(tables, c"CCEL", 56)? != table || read_at(data, c"CCEL", log.len())? != log {
         return Err(GcpExecutionQuoteError::InvalidEvidence);
     }
-    Ok(GcpRawExecutionEvidence {
-        tdx_quote: quote,
-        ccel_table: table,
-        ccel_log: log,
-    })
+    Ok(())
 }
 
 fn validate_binding(report: &[u8; 64]) -> Result<()> {
@@ -171,12 +211,12 @@ fn read_at(directory: &File, name: &CStr, maximum: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-struct ReportDirectory {
+struct ReportItem {
     parent: File,
-    item: File,
     name: CString,
+    remove_on_drop: bool,
 }
-impl ReportDirectory {
+impl ReportItem {
     fn create(parent: File) -> Result<Self> {
         let sequence = REPORT_SEQUENCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
@@ -189,37 +229,59 @@ impl ReportDirectory {
         if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
             return Err(GcpExecutionQuoteError::Unavailable);
         }
-        let item = match open_directory_at(&parent, &name) {
-            Ok(item) => item,
-            Err(error) => {
-                // SAFETY: only remove the empty child created by this call.
-                unsafe {
-                    libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
-                }
-                return Err(error);
-            }
-        };
-        Ok(Self { parent, item, name })
+        Ok(Self {
+            parent,
+            name,
+            remove_on_drop: true,
+        })
     }
-    fn exact(&self, name: &CStr, expected: &[u8]) -> Result<()> {
-        if read_at(&self.item, name, 64)? != expected {
-            return Err(GcpExecutionQuoteError::InvalidEvidence);
-        }
-        Ok(())
+
+    fn with_directory<T>(
+        mut self,
+        collect: impl FnOnce(&File) -> Result<T>,
+    ) -> std::result::Result<T, GcpQuoteCollectionError> {
+        let result = open_directory_at(&self.parent, &self.name).and_then(|dir| collect(&dir));
+        // All attribute and directory handles have closed. Attempt removal once
+        // on the normal path; Drop covers unwinding before this point.
+        self.remove_on_drop = false;
+        self.remove().map_err(|errno| ReportCleanupError {
+            collection: result.as_ref().err().copied(),
+            errno,
+        })?;
+        Ok(result?)
     }
-}
-impl Drop for ReportDirectory {
-    fn drop(&mut self) {
-        // SAFETY: held parent FD and private name identify our configfs item.
-        // Removal failure does not convert failed collection into success.
-        unsafe {
+
+    fn remove(&self) -> std::result::Result<(), i32> {
+        // SAFETY: parent and generated component remain live throughout unlinkat.
+        if unsafe {
             libc::unlinkat(
                 self.parent.as_raw_fd(),
                 self.name.as_ptr(),
                 libc::AT_REMOVEDIR,
-            );
+            )
+        } == 0
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO))
         }
     }
+}
+impl Drop for ReportItem {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = self.remove();
+        }
+    }
+}
+
+fn exact(report: &File, name: &CStr, expected: &[u8]) -> Result<()> {
+    if read_at(report, name, 64)? != expected {
+        return Err(GcpExecutionQuoteError::InvalidEvidence);
+    }
+    Ok(())
 }
 
 fn descriptor_capacity(table: &[u8]) -> Result<usize> {

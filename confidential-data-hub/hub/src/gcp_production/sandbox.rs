@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    checked, hash_syntax, public_bytes, raw48, receive_packet, send_packet, ControlIo,
-    ManagementKey, ProductionRejected, Result, FRAME_TIMEOUT,
+    after_child_cleanup, checked, diagnostic_outcome, hash_syntax, public_bytes, raw48,
+    receive_packet, send_packet, ControlIo, ManagementKey, ProductionRejected, ReadyDiagnostic,
+    ReadyStage, Rejected, Result, FRAME_TIMEOUT,
 };
 use execution_proof_contract::gcp_startup::{GcpAttemptPlanV1, MAX_SPEC_BYTES};
 use execution_proof_handoff::{
@@ -33,26 +34,28 @@ impl EarlySandbox {
         management_key: ManagementKey,
         control: &mut ControlIo,
     ) -> Result<Self> {
-        let (mut channel, role) = checked(sandbox_gateway::launch(embedded))?;
+        let (mut channel, role) =
+            sandbox_gateway::launch(embedded).map_err(ProductionRejected::Startup)?;
         let ready = receive_event(&mut channel, Instant::now() + CONTROL_TIMEOUT).await?;
         if !matches!(ready, ChildEvent::Ready) {
-            return Err(ProductionRejected);
+            return Err(Rejected);
         }
-        let relay = checked(gcp_startup::launch_management_relay(
+        let mut relay = checked(gcp_startup::launch_management_relay(
             embedded,
             &management_key.0,
         ))?;
         drop(management_key);
-        control
-            .publish("sandbox-ready", &serde_json::json!({}))
-            .await?;
-
         let ChildEvent::Candidate {
             container_id,
             wire_sha384,
-        } = receive_event(&mut channel, Instant::now() + FRAME_TIMEOUT).await?
+        } = wait_candidate(
+            control,
+            || matches!(relay.is_running(), Ok(true)),
+            receive_event(&mut channel, Instant::now() + FRAME_TIMEOUT),
+        )
+        .await?
         else {
-            return Err(ProductionRejected);
+            return Err(Rejected);
         };
         validate_candidate(&container_id, &wire_sha384)?;
         control
@@ -74,48 +77,89 @@ impl EarlySandbox {
         plan: &GcpAttemptPlanV1,
         image_ref: String,
         effective_spec: &[u8],
-    ) -> Result<()> {
+    ) -> std::result::Result<(), ReadyDiagnostic> {
+        let rejected = |_| ReadyDiagnostic::rejected(ReadyStage::SandboxLifetime);
         require_candidate_plan(
             &self.candidate_id,
             &plan.container_id,
             &plan.effective_spec_sha384,
             effective_spec,
-        )?;
+        )
+        .map_err(rejected)?;
         let spec = checked(gcp_startup::sealed_public_file(
             effective_spec,
             MAX_SPEC_BYTES,
-        ))?;
+        ))
+        .map_err(rejected)?;
         let command = checked(serde_json::to_vec(&ParentCommand::Bind {
             container_id: plan.container_id.clone(),
             image_ref,
-        }))?;
-        let deadline = Instant::now() + CONTROL_TIMEOUT;
-        send_packet(&mut self.channel, deadline, &command, Some(spec.as_fd())).await?;
-        match receive_event(&mut self.channel, deadline).await? {
+        }))
+        .map_err(rejected)?;
+        match self
+            .command_event(&command, Some(spec.as_fd()), ReadyStage::SandboxLifetime)
+            .await?
+        {
             ChildEvent::Bound => Ok(()),
-            _ => Err(ProductionRejected),
+            _ => Err(rejected(Rejected)),
         }
     }
 
-    pub(super) async fn attach(&mut self) -> Result<()> {
-        let command = checked(serde_json::to_vec(&ParentCommand::Attach))?;
-        let deadline = Instant::now() + CONTROL_TIMEOUT;
-        send_packet(&mut self.channel, deadline, &command, None).await?;
-        match receive_event(&mut self.channel, deadline).await? {
+    pub(super) async fn attach(&mut self) -> std::result::Result<(), ReadyDiagnostic> {
+        let rejected = |_| ReadyDiagnostic::rejected(ReadyStage::SandboxAttach);
+        let command = checked(serde_json::to_vec(&ParentCommand::Attach)).map_err(rejected)?;
+        match self
+            .command_event(&command, None, ReadyStage::SandboxAttach)
+            .await?
+        {
             ChildEvent::Attached => Ok(()),
-            _ => Err(ProductionRejected),
+            _ => Err(rejected(Rejected)),
         }
+    }
+
+    async fn command_event(
+        &mut self,
+        command: &[u8],
+        fd: Option<std::os::fd::BorrowedFd<'_>>,
+        stage: ReadyStage,
+    ) -> std::result::Result<ChildEvent, ReadyDiagnostic> {
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
+        while_relay_running(|| matches!(self.relay.is_running(), Ok(true)), async {
+            send_packet(&mut self.channel, deadline, command, fd).await?;
+            receive_event(&mut self.channel, deadline).await
+        })
+        .await?
+        .map_err(|_| ReadyDiagnostic::rejected(stage))
+    }
+
+    pub(super) async fn guard_relay<T>(
+        &mut self,
+        work: impl std::future::Future<Output = T>,
+    ) -> std::result::Result<T, ReadyDiagnostic> {
+        while_relay_running(|| matches!(self.relay.is_running(), Ok(true)), work).await
     }
 
     /// No message is expected while the owner waits for the signed plan or
     /// protected readiness. An unexpected packet or closed peer ends the wait.
-    pub(super) async fn ended_or_unexpected_event(&mut self) {
-        while matches!(self.channel.try_receive(FdExpectation::None), Ok(None)) {
+    pub(super) async fn ended_or_unexpected_event(&mut self) -> ReadyDiagnostic {
+        loop {
+            if !matches!(self.relay.is_running(), Ok(true)) {
+                return ReadyDiagnostic::rejected(ReadyStage::ManagementRelay);
+            }
+            if !matches!(self.channel.try_receive(FdExpectation::None), Ok(None)) {
+                return ReadyDiagnostic::rejected(ReadyStage::SandboxLifetime);
+            }
             sleep(Duration::from_millis(1)).await;
         }
     }
 
     pub(super) async fn finish_after_archive_ack(mut self) -> Result<()> {
+        let primary = self.release_exit_and_drain().await;
+        let result = after_child_cleanup(primary, self.relay.stop_and_wait());
+        after_child_cleanup(result, self.role.terminate_and_wait())
+    }
+
+    async fn release_exit_and_drain(&mut self) -> Result<()> {
         let command = checked(serde_json::to_vec(&ParentCommand::ReleaseExit {}))?;
         send_packet(
             &mut self.channel,
@@ -126,18 +170,43 @@ impl EarlySandbox {
         .await?;
         let deadline = Instant::now() + DRAIN_TIMEOUT;
         // Kata releases the app exit and drains worker teardown over this relay.
-        let role = loop {
+        loop {
             if Instant::now() >= deadline {
-                break Err(ProductionRejected);
+                break Err(Rejected);
             }
             // Poll the thread-bound role owner without moving it off this runtime.
             match self.role.wait(Duration::from_millis(1)) {
                 Err(StartupError::Deadline) => sleep(Duration::from_millis(1)).await,
-                result => break checked(result),
+                result => break result.map_err(ProductionRejected::Startup),
             }
-        };
-        let relay = checked(self.relay.stop_and_wait());
-        role.and(relay)
+        }
+    }
+}
+
+pub(super) async fn wait_candidate(
+    control: &mut ControlIo,
+    running: impl FnMut() -> bool,
+    candidate: impl std::future::Future<Output = Result<ChildEvent>>,
+) -> Result<ChildEvent> {
+    control
+        .publish("sandbox-ready", &serde_json::json!({}))
+        .await?;
+    let result = while_relay_running(running, candidate).await;
+    diagnostic_outcome(control, result).await?
+}
+
+// The role owner is thread-bound. Poll its child in the same task; dropping
+// this wait after a normal phase transition leaves no observer behind.
+async fn while_relay_running<T>(
+    mut running: impl FnMut() -> bool,
+    work: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, ReadyDiagnostic> {
+    tokio::select! {
+        biased;
+        () = async {
+            while running() { sleep(Duration::from_millis(10)).await; }
+        } => Err(ReadyDiagnostic::rejected(ReadyStage::ManagementRelay)),
+        value = work => Ok(value),
     }
 }
 
@@ -154,7 +223,7 @@ fn validate_candidate(container_id: &str, wire_sha384: &str) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
         || !hash_syntax(wire_sha384, 48)
     {
-        return Err(ProductionRejected);
+        return Err(Rejected);
     }
     Ok(())
 }
@@ -168,7 +237,7 @@ fn require_candidate_plan(
     public_bytes(effective_spec, MAX_SPEC_BYTES)?;
     let actual: [u8; 48] = Sha384::digest(effective_spec).into();
     if candidate_id != signed_id || actual != raw48(signed_spec_sha384)? {
-        return Err(ProductionRejected);
+        return Err(Rejected);
     }
     Ok(())
 }

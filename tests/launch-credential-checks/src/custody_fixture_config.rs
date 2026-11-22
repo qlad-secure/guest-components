@@ -33,6 +33,8 @@ pub enum TaskCase {
     SpecMismatch,
     PostExecFailure,
     CaptureRejected,
+    RegistrationRejected,
+    DetachFailed,
 }
 
 #[derive(Serialize, Deserialize)]

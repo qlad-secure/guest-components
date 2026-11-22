@@ -11,7 +11,7 @@ use image_rs::preparation::rootfs_staging::{
 
 pub(super) struct StagingConfiguration {
     parent: PrivateStagingParent,
-    limits: RootfsStagingLimits,
+    pub(super) limits: RootfsStagingLimits,
 }
 
 pub(super) struct StagedBinding {
@@ -172,9 +172,21 @@ impl PreparationAttempt {
             .take()
             .ok_or(PreparationError::InvalidConfiguration)?;
         let layers = std::mem::take(&mut checked._layers);
-        let rootfs =
-            RootfsStaging::from_checked_layers(configuration.parent, layers, configuration.limits)
-                .map_err(|_| PreparationError::StagingRejected)?;
+        let rootfs = RootfsStaging::from_checked_layers(
+            configuration.parent,
+            layers,
+            configuration.limits,
+        )
+        .map_err(|error| {
+            if error.cleanup_failed
+                || error.cause
+                    == image_rs::preparation::rootfs_staging::RootfsStagingError::WriteFailed
+            {
+                PreparationError::StagingFailure(error)
+            } else {
+                PreparationError::StagingRejected
+            }
+        })?;
         self.state = State::RootfsStaged(StagedBinding {
             checked,
             rootfs,
@@ -202,15 +214,16 @@ impl PreparationAttempt {
         &self,
         spec: &image_rs::preparation::launch_spec::BoundEffectiveSpec,
         limits: image_rs::preparation::static_elf::StaticElfLimits,
-    ) -> Result<image_rs::preparation::rootfs_staging::CheckedStagingExecutable, PreparationError>
-    {
+    ) -> Result<
+        image_rs::preparation::rootfs_staging::CheckedStagingExecutable,
+        runtime::RuntimeError,
+    > {
         match &self.state {
             State::RootfsStaged(staged) => staged
                 .rootfs
                 .check_static_executable(spec, limits)
-                .map_err(|_| PreparationError::StagingRejected),
-            State::Terminal => Err(PreparationError::Unavailable),
-            _ => Err(PreparationError::NotReady),
+                .map_err(runtime::RuntimeError::ExecutableRejected),
+            _ => Err(runtime::RuntimeError::Unavailable),
         }
     }
 }
@@ -233,7 +246,7 @@ impl PreparationAttempt {
             staged.erofs = ErofsState::Built(Box::new(
                 builder
                     .build(&staged.rootfs, cancelled)
-                    .map_err(|_| PreparationError::StagingRejected)?,
+                    .map_err(PreparationError::BuilderFailure)?,
             ));
         }
         let summary = match &staged.erofs {

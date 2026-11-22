@@ -122,6 +122,10 @@ impl CheckedRuntimeSummary {
 
 #[cfg(test)]
 impl CheckedRuntimeAttempt {
+    pub(crate) fn before_snapshot(&mut self, action: impl FnOnce() + Send + Sync + 'static) {
+        self.0.before_snapshot = Some(Box::new(action));
+    }
+
     pub(crate) fn set_stage_barrier(
         &mut self,
         reached: oneshot::Sender<()>,

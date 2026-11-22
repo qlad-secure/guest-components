@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     fs,
-    os::unix::fs::{FileTypeExt, symlink},
+    os::unix::fs::{symlink, FileTypeExt},
 };
 
 fn report() -> [u8; 64] {
@@ -46,7 +46,7 @@ fn binding_shape_fails_before_any_tsm_or_acpi_access() {
     assert_eq!(validate_binding(&report()), Ok(()));
     assert_eq!(
         collect_gcp_tdx_execution_evidence([0; 64]).unwrap_err(),
-        GcpExecutionQuoteError::InvalidBinding
+        GcpExecutionQuoteError::InvalidBinding.into()
     );
     for offset in 48..64 {
         let mut value = report();
@@ -151,12 +151,10 @@ fn bounded_reads_reject_symlinks_directories_fifo_empty_and_oversize() {
     assert!(read_at(&dir, c"directory", 32).is_err());
     let path = CString::new(temp.path().join("fifo").as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-    assert!(
-        fs::metadata(temp.path().join("fifo"))
-            .unwrap()
-            .file_type()
-            .is_fifo()
-    );
+    assert!(fs::metadata(temp.path().join("fifo"))
+        .unwrap()
+        .file_type()
+        .is_fifo());
     assert!(read_at(&dir, c"fifo", 32).is_err());
     assert!(read_at(&dir, c"data", 0).is_err());
     assert!(read_at(&dir, c"data", MAX_GCP_CCEL_BYTES + 1).is_err());
@@ -176,22 +174,105 @@ fn directory_traversal_rejects_links_at_every_component() {
 fn report_directory_provider_generation_and_cleanup_are_checked_without_tdx() {
     let temp = tempfile::tempdir().unwrap();
     let parent = File::open(temp.path()).unwrap();
-    let report = ReportDirectory::create(parent).unwrap();
-    let path = temp.path().join(report.name.to_str().unwrap());
-    fs::write(path.join("provider"), b"tdx_guest\n").unwrap();
-    fs::write(path.join("generation"), b"0\n").unwrap();
-    assert_eq!(report.exact(c"provider", b"tdx_guest\n"), Ok(()));
-    assert!(report.exact(c"provider", b"sev_guest\n").is_err());
-    assert_eq!(report.exact(c"generation", b"0\n"), Ok(()));
-    for bad in [b"1\n".as_slice(), b"2\n", b"01\n", b"0", b"0\nextra"] {
-        fs::write(path.join("generation"), bad).unwrap();
-        assert!(report.exact(c"generation", b"0\n").is_err());
-    }
-    for name in ["provider", "generation"] {
-        fs::remove_file(path.join(name)).unwrap();
-    }
-    drop(report);
+    let item = ReportItem::create(parent).unwrap();
+    let path = temp.path().join(item.name.to_str().unwrap());
+    item.with_directory(|report| {
+        fs::write(path.join("provider"), b"tdx_guest\n").unwrap();
+        fs::write(path.join("generation"), b"0\n").unwrap();
+        assert_eq!(exact(report, c"provider", b"tdx_guest\n"), Ok(()));
+        assert!(exact(report, c"provider", b"sev_guest\n").is_err());
+        assert_eq!(exact(report, c"generation", b"0\n"), Ok(()));
+        for bad in [b"1\n".as_slice(), b"2\n", b"01\n", b"0", b"0\nextra"] {
+            fs::write(path.join("generation"), bad).unwrap();
+            assert!(exact(report, c"generation", b"0\n").is_err());
+        }
+        for name in ["provider", "generation"] {
+            fs::remove_file(path.join(name)).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
     assert!(!path.exists());
+}
+
+#[test]
+fn report_cleanup_preserves_collection_outcome_and_unlink_errno() {
+    for primary in [None, Some(GcpExecutionQuoteError::InvalidBinding)] {
+        let temp = tempfile::tempdir().unwrap();
+        let item = ReportItem::create(File::open(temp.path()).unwrap()).unwrap();
+        let path = temp.path().join(item.name.to_str().unwrap());
+        fs::write(path.join("fixture"), []).unwrap();
+        let result = item.with_directory(|_| primary.map_or(Ok(42), Err));
+        assert_eq!(
+            result,
+            Err(ReportCleanupError {
+                collection: primary,
+                errno: libc::ENOTEMPTY
+            }
+            .into())
+        );
+        assert!(path.is_dir());
+    }
+}
+
+#[test]
+fn collection_failure_with_successful_removal_returns_the_original_cause() {
+    let temp = tempfile::tempdir().unwrap();
+    let item = ReportItem::create(File::open(temp.path()).unwrap()).unwrap();
+    let path = temp.path().join(item.name.to_str().unwrap());
+    let result = item.with_directory::<()>(|_| Err(GcpExecutionQuoteError::InvalidEvidence));
+    assert_eq!(result, Err(GcpExecutionQuoteError::InvalidEvidence.into()));
+    assert!(!path.exists());
+}
+
+#[test]
+fn failed_open_after_mkdir_preserves_both_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let item = ReportItem::create(File::open(temp.path()).unwrap()).unwrap();
+    fs::remove_dir(temp.path().join(item.name.to_str().unwrap())).unwrap();
+    let result = item.with_directory::<()>(|_| panic!("collection after a failed open"));
+    assert_eq!(
+        result,
+        Err(ReportCleanupError {
+            collection: Some(GcpExecutionQuoteError::Unavailable),
+            errno: libc::ENOENT,
+        }
+        .into())
+    );
+}
+
+#[test]
+fn ccel_reread_rejects_a_changed_table_or_log() {
+    let root = tempfile::tempdir().unwrap();
+    let data_path = root.path().join("data");
+    fs::create_dir(&data_path).unwrap();
+    let tables = File::open(root.path()).unwrap();
+    let data = File::open(&data_path).unwrap();
+    let original = table(4, 0x100000);
+    fs::write(root.path().join("CCEL"), &original).unwrap();
+    fs::write(data_path.join("CCEL"), b"abcd").unwrap();
+    assert_eq!(recheck_ccel(&tables, &data, &original, b"abcd"), Ok(()));
+    fs::write(data_path.join("CCEL"), b"abce").unwrap();
+    assert_eq!(
+        recheck_ccel(&tables, &data, &original, b"abcd"),
+        Err(GcpExecutionQuoteError::InvalidEvidence)
+    );
+    fs::write(data_path.join("CCEL"), b"abcd").unwrap();
+    fs::write(root.path().join("CCEL"), table(4, 0x200000)).unwrap();
+    assert_eq!(
+        recheck_ccel(&tables, &data, &original, b"abcd"),
+        Err(GcpExecutionQuoteError::InvalidEvidence)
+    );
+}
+
+#[test]
+fn unavailable_tsm_report_directory_has_an_io_failure_class() {
+    let root = tempfile::tempdir().unwrap();
+    let configfs = File::open(root.path()).unwrap();
+    assert_eq!(
+        open_directory_at(&configfs, c"report").unwrap_err(),
+        GcpExecutionQuoteError::Unavailable
+    );
 }
 
 #[test]
@@ -205,6 +286,6 @@ fn missing_native_tdx_and_ccel_returns_unavailable_without_sample_fallback() {
     }
     assert_eq!(
         collect_gcp_tdx_execution_evidence(report()).unwrap_err(),
-        GcpExecutionQuoteError::Unavailable
+        GcpExecutionQuoteError::Unavailable.into()
     );
 }

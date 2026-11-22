@@ -42,21 +42,34 @@ impl Fixture {
         image_policy_sha384: String,
         effective_launch_sha384: String,
     ) -> Self {
+        Self::with_grant(
+            manifest_sha256,
+            image_policy_sha384,
+            effective_launch_sha384,
+            |_| {},
+        )
+        .unwrap()
+    }
+
+    fn with_grant(
+        manifest_sha256: String,
+        image_policy_sha384: String,
+        effective_launch_sha384: String,
+        edit: impl FnOnce(&mut LaunchGrant),
+    ) -> Result<Self, RecorderError> {
         let mut keys = GcpLaunchKeys::generate(binding()).unwrap();
         let public = keys.keywrap_public_key().unwrap();
         let authority = key();
         let proof = key();
         install_invalid_qvl_software_capture(&mut keys, &authority);
-        let raw = LaunchGrant {
+        let capture = keys.capture.as_ref().unwrap();
+        let mut raw = LaunchGrant {
             version: VERSION,
             purpose: GRANT_PURPOSE.into(),
-            audience: "recorder-fixture".into(),
+            audience: capture.challenge.audience.clone(),
             proof_required: true,
             grant_id: "grant".into(),
-            validity: ValidityWindow {
-                not_before: 100,
-                expires: 200,
-            },
+            validity: capture.challenge.validity,
             binding: LaunchBinding {
                 authority: "authority".into(),
                 tenant: "tenant".into(),
@@ -65,13 +78,13 @@ impl Fixture {
                 attempt_id: "attempt".into(),
                 boot_id: keys.boot_id().into(),
                 channel_key_sha384: hash(&keys.recorder_public_key()),
-                bootstrap_context_sha384: keys.capture.as_ref().unwrap().context_sha384.clone(),
+                bootstrap_context_sha384: capture.context_sha384.clone(),
                 selected_manifest_sha256: manifest_sha256,
                 effective_launch_sha384,
                 profile_sha384: binding().digest_sha384().unwrap(),
                 launch_policy_sha384: "05".repeat(48),
                 image_policy_sha384,
-                challenge_sha384: "07".repeat(48),
+                challenge_sha384: capture.challenge.digest_sha384().unwrap(),
             },
         };
         let config = GcpRecorderConfig {
@@ -98,13 +111,14 @@ impl Fixture {
             delivery_audience: "credential-recorder".into(),
             delivery_issuer: "kbs-delivery".into(),
         };
+        edit(&mut raw);
         let signature = hex(authority.sign(&raw.signing_bytes().unwrap()).as_ref());
         let wire = serde_json::to_vec(&Signed {
             statement: raw,
             signature,
         })
         .unwrap();
-        let mut recorder = keys.into_recorder(wire.clone(), config).unwrap();
+        let mut recorder = keys.into_recorder(wire.clone(), config)?;
         let server_nonce = [10; 32];
         let nonce = execution_proof_client::gcp::quote_nonce(
             recorder.client.grant().grant_digest(),
@@ -118,13 +132,13 @@ impl Fixture {
         .unwrap();
         recorder.accept_begin_response(&serde_json::to_vec(&json!({"session_id":"0b".repeat(32),"quote_nonce":nonce,
             "grant_digest":recorder.client.grant().grant_digest(),"canonical_runtime_b64":STANDARD.encode(runtime),"version":2,"purpose":execution_proof_client::gcp::BEGIN_PURPOSE,"boot_binding_sha384":binding().digest_sha384().unwrap(),"server_nonce_hex":hex(&server_nonce)})).unwrap()).unwrap();
-        Self {
+        Ok(Self {
             recorder,
             proof,
             public,
             authority,
             signed_grant: wire,
-        }
+        })
     }
     pub(crate) async fn ready() -> Self {
         Self::finish_ready(Self::new()).await
@@ -136,6 +150,14 @@ impl Fixture {
     #[allow(dead_code, reason = "Used by the CDH integration fixture")]
     pub(crate) async fn ready_with_image_policy(manifest: String, policy: String) -> Self {
         Self::finish_ready(Self::new_with_image_policy(manifest, policy)).await
+    }
+    #[allow(dead_code, reason = "Used by the CDH checked-attempt integration test")]
+    pub(crate) async fn ready_with_effective_spec(
+        manifest: String,
+        policy: String,
+        spec: String,
+    ) -> Self {
+        Self::finish_ready(Self::new_with_effective_spec(manifest, policy, spec)).await
     }
     async fn finish_ready(mut f: Self) -> Self {
         let evidence =
@@ -304,7 +326,7 @@ fn challenge() -> GcpBootstrapChallenge {
     GcpBootstrapChallenge {
         version: GCP_BOOTSTRAP_VERSION,
         purpose: gcp_bootstrap::GCP_BOOTSTRAP_CHALLENGE_PURPOSE.into(),
-        audience: "bootstrap".into(),
+        audience: "recorder-fixture".into(),
         authority: "authority".into(),
         tenant: "tenant".into(),
         workload_id: "workload".into(),
@@ -556,4 +578,59 @@ fn authenticated_grant_cannot_switch_cached_boot_scope_keys_or_capture_context()
             "{field}"
         );
     }
+}
+
+#[test]
+fn signed_grant_requires_captured_challenge_digest_and_window() {
+    let cases: &[(&str, fn(&mut LaunchGrant))] = &[
+        ("challenge_sha384", |g| {
+            g.binding.challenge_sha384 = "07".repeat(48)
+        }),
+        ("not_before", |g| g.validity.not_before -= 1),
+        ("expires", |g| g.validity.expires += 1),
+    ];
+    for (field, edit) in cases {
+        let result = Fixture::with_grant("02".repeat(32), "06".repeat(48), "03".repeat(48), edit);
+        assert_eq!(
+            result.err(),
+            Some(RecorderError::BindingMismatch),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn signed_grant_may_narrow_the_challenge_window() {
+    let fixture = Fixture::with_grant("02".repeat(32), "06".repeat(48), "03".repeat(48), |g| {
+        g.validity.not_before += 1;
+        g.validity.expires -= 1;
+    })
+    .unwrap();
+    assert!(fixture.recorder.session_id().is_some());
+}
+
+#[test]
+#[cfg(feature = "launch-recorder-gcp-tdx")]
+fn collector_and_evidence_bounds_keep_their_recorder_classes() {
+    use attester::gcp_execution_quote::GcpExecutionQuoteError as Quote;
+    for (cause, expected) in [
+        (Quote::Unavailable, RecorderError::AttesterUnavailable),
+        (Quote::InvalidBinding, RecorderError::BindingMismatch),
+        (Quote::InvalidEvidence, RecorderError::InvalidEvidence),
+        (Quote::Bounds, RecorderError::TooLarge),
+    ] {
+        assert_eq!(quote_error(cause.into()), expected);
+        let failure = attester::gcp_execution_quote::ReportCleanupError {
+            collection: Some(cause),
+            errno: 16,
+        };
+        assert_eq!(
+            quote_error(failure.into()),
+            RecorderError::ReportCleanup(failure)
+        );
+    }
+    assert_eq!(
+        evidence_error(execution_proof_contract::Error::TooLarge),
+        RecorderError::TooLarge
+    );
 }

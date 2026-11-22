@@ -525,6 +525,12 @@ async fn check_all_content(
     let limits = content_limits(&signed.bound)?;
     let mut total_tar = 0usize;
     let mut total_ciphertext = 0usize;
+    let mut remaining_entries = signed
+        .bound
+        ._material
+        .staging
+        .as_ref()
+        .map_or(usize::MAX, |staging| staging.limits.applied_entries);
     let mut checked_layers = Vec::with_capacity(operations.len());
     let mut summaries = Vec::with_capacity(operations.len());
     for ((layer, operation), ciphertext) in signed
@@ -568,6 +574,9 @@ async fn check_all_content(
         )
         .await
         .map_err(|_| PreparationError::ContentRejected)?;
+        remaining_entries = remaining_entries
+            .checked_sub(checked.tar_entries())
+            .ok_or(PreparationError::TooLarge)?;
         let tar_bytes =
             usize::try_from(checked.tar_byte_len()).map_err(|_| PreparationError::TooLarge)?;
         total_tar = total_tar

@@ -35,6 +35,8 @@ use ring::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(feature = "launch-recorder-gcp-tdx")]
+pub use attester::gcp_execution_quote::{GcpExecutionQuoteError, ReportCleanupError};
 pub use super::launch_recorder::RecorderError;
 
 /// Trusted static scope. This is not an RPC payload or an inferred server result.
@@ -153,7 +155,7 @@ impl GcpLaunchKeys {
             let evidence = collect_fixed(report)?;
             let context_sha384 =
                 gcp_bootstrap::bootstrap_context_sha384(&challenge, &binding, &evidence)
-                    .map_err(|_| RecorderError::InvalidEvidence)?;
+                    .map_err(evidence_error)?;
             self.capture = Some(GcpBootstrapCapture {
                 challenge,
                 binding,
@@ -232,6 +234,9 @@ impl GcpLaunchKeys {
             || scope.boot_id != self.boot_id
             || scope.channel_key_sha384 != hash(&self.recorder_public_key())
             || scope.bootstrap_context_sha384 != capture.context_sha384
+            || scope.challenge_sha384 != capture.binding.challenge_sha384
+            || grant.validity().not_before < challenge.validity.not_before
+            || grant.validity().expires > challenge.validity.expires
         {
             return Err(RecorderError::BindingMismatch);
         }
@@ -295,7 +300,7 @@ impl GcpLaunchRecorder {
         }
         let evidence = collect_fixed(self.client.report_data_full64()?)?
             .encode()
-            .map_err(|_| RecorderError::InvalidEvidence)?;
+            .map_err(evidence_error)?;
         let request = self.client.capture_request(&evidence)?;
         self.evidence = Some(evidence);
         self.capture_request = Some(request.clone());
@@ -313,6 +318,16 @@ impl GcpLaunchRecorder {
 
     pub fn resource_challenge_request(&self) -> Result<Vec<u8>, RecorderError> {
         Ok(self.client.resource_challenge_request()?)
+    }
+
+    pub fn capture_outcome(
+        &self,
+        status: u16,
+        response: &[u8],
+    ) -> Result<execution_proof_client::gcp::CaptureState, execution_proof_client::ClientError>
+    {
+        self.client
+            .capture_outcome(status, response, self.config.as_data_sha384.as_deref())
     }
     pub fn accept_resource_challenge_response(
         &mut self,
@@ -544,13 +559,36 @@ impl GcpAttemptCredential {
     }
 }
 
+fn evidence_error(error: execution_proof_contract::Error) -> RecorderError {
+    match error {
+        execution_proof_contract::Error::TooLarge => RecorderError::TooLarge,
+        _ => RecorderError::InvalidEvidence,
+    }
+}
+
+#[cfg(feature = "launch-recorder-gcp-tdx")]
+fn quote_error(error: attester::gcp_execution_quote::GcpQuoteCollectionError) -> RecorderError {
+    use attester::gcp_execution_quote::GcpExecutionQuoteError::*;
+    let cause = match error {
+        attester::gcp_execution_quote::GcpQuoteCollectionError::Collection(cause) => cause,
+        attester::gcp_execution_quote::GcpQuoteCollectionError::ReportCleanup(failure) => {
+            return RecorderError::ReportCleanup(failure)
+        }
+    };
+    match cause {
+        Unavailable => RecorderError::AttesterUnavailable,
+        InvalidBinding => RecorderError::BindingMismatch,
+        InvalidEvidence => RecorderError::InvalidEvidence,
+        Bounds => RecorderError::TooLarge,
+    }
+}
+
 fn collect_fixed(report: [u8; 64]) -> Result<GcpLaunchEvidence, RecorderError> {
     #[cfg(feature = "launch-recorder-gcp-tdx")]
     {
         let raw = attester::gcp_execution_quote::collect_gcp_tdx_execution_evidence(report)
-            .map_err(|_| RecorderError::AttesterUnavailable)?;
-        GcpLaunchEvidence::new(raw.tdx_quote, raw.ccel_table, raw.ccel_log)
-            .map_err(|_| RecorderError::InvalidEvidence)
+            .map_err(quote_error)?;
+        GcpLaunchEvidence::new(raw.tdx_quote, raw.ccel_table, raw.ccel_log).map_err(evidence_error)
     }
     #[cfg(not(feature = "launch-recorder-gcp-tdx"))]
     {

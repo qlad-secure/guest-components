@@ -46,14 +46,24 @@ fn expected_projection(
 
 #[tokio::test]
 async fn native_final_task_cross_process_binds_spec_and_captures_before_resume() {
-    let mut observations = Vec::new();
-    for case in [
+    run_task_cases(&[
         TaskCase::Positive,
         TaskCase::CancelBeforeStart,
         TaskCase::SpecMismatch,
         TaskCase::PostExecFailure,
         TaskCase::CaptureRejected,
-    ] {
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn native_registration_and_detach_failures_preserve_terminal_state() {
+    run_task_cases(&[TaskCase::RegistrationRejected, TaskCase::DetachFailed]).await;
+}
+
+async fn run_task_cases(cases: &[TaskCase]) {
+    let mut observations = Vec::new();
+    for &case in cases {
         let mut fixture = CustodyFixture::new_with_case(case).await;
         let requests = fixture.server.requests();
         fixture.until_status(CustodyProducerStatus::Finalized).await;
@@ -73,14 +83,20 @@ async fn native_final_task_cross_process_binds_spec_and_captures_before_resume()
         assert_eq!(result["mountinfo_unchanged"], true);
         assert_eq!(result["descriptor_cleanup"], true);
         assert_eq!(result["active_after_task_exit"], 0);
-        let record_expected = matches!(case, TaskCase::Positive | TaskCase::PostExecFailure);
+        let record_expected = matches!(
+            case,
+            TaskCase::Positive | TaskCase::PostExecFailure | TaskCase::DetachFailed
+        );
         let observed_expected = record_expected || case == TaskCase::CaptureRejected;
         assert_eq!(result["observed"], observed_expected);
         assert_eq!(result["captured"], record_expected);
         assert_eq!(result["marker_seen"], case == TaskCase::Positive);
         assert_eq!(
             result["failed_after_exec"],
-            matches!(case, TaskCase::PostExecFailure | TaskCase::CaptureRejected)
+            matches!(
+                case,
+                TaskCase::PostExecFailure | TaskCase::CaptureRejected | TaskCase::DetachFailed
+            )
         );
         if record_expected {
             assert_eq!(result["capture_before_resume"], true);
@@ -112,7 +128,9 @@ async fn native_final_task_cross_process_binds_spec_and_captures_before_resume()
         match case {
             TaskCase::Positive => assert_eq!(result["exit_code"], 0),
             TaskCase::PostExecFailure => assert_eq!(result["exit_code"], 139),
-            TaskCase::CaptureRejected => assert_eq!(result["exit_code"], 137),
+            TaskCase::CaptureRejected | TaskCase::RegistrationRejected | TaskCase::DetachFailed => {
+                assert_eq!(result["exit_code"], 137)
+            }
             _ => {}
         }
         assert_eq!(fixture.trace.lock().unwrap().calls.len(), 1);
@@ -123,7 +141,7 @@ async fn native_final_task_cross_process_binds_spec_and_captures_before_resume()
         println!("ONB17_FINAL_TASK_CASE={result}");
         observations.push(result);
     }
-    assert_eq!(observations.len(), 5);
+    assert_eq!(observations.len(), cases.len());
     println!(
         "ONB17_FINAL_TASK_RESULT={}",
         json!({"status":"PASS", "cases":observations})

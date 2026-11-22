@@ -91,6 +91,10 @@ pub enum PreparationError {
     ContentRejected,
     #[cfg(feature = "launch-preparation-content")]
     StagingRejected,
+    #[cfg(feature = "launch-preparation-content")]
+    StagingFailure(image_rs::preparation::rootfs_staging::StagingFailure),
+    #[cfg(feature = "launch-preparation-erofs")]
+    BuilderFailure(image_rs::preparation::erofs_builder::ErofsBuildError),
 }
 
 impl fmt::Display for PreparationError {
@@ -110,6 +114,10 @@ impl fmt::Display for PreparationError {
             Self::SignatureRejected => "preparation image signature rejected",
             #[cfg(feature = "launch-preparation-content")]
             Self::ContentRejected => "preparation layer content rejected",
+            #[cfg(feature = "launch-preparation-content")]
+            Self::StagingFailure(error) => return error.fmt(f),
+            #[cfg(feature = "launch-preparation-erofs")]
+            Self::BuilderFailure(error) => return error.fmt(f),
             #[cfg(feature = "launch-preparation-content")]
             Self::StagingRejected => "preparation rootfs staging rejected",
         })

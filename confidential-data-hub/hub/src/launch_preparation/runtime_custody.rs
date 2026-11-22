@@ -255,11 +255,20 @@ impl CustodyRuntimeAttempt {
             .map_err(CustodyProducerError::Preparation)
     }
     #[cfg(feature = "launch-preparation-runtime-gcp")]
-    pub fn gcp_credential_request(&self, aggregate: &[u8]) -> Result<Vec<u8>, CustodyProducerError> {
+    pub(crate) async fn gcp_credential_response(
+        &self,
+        grant: &[u8],
+        aggregate: &[u8],
+        receipt: &[u8],
+        deadline: Instant,
+        post: impl AsyncFnMut(&[u8]) -> Result<(u16, Vec<u8>), execution_proof_client::ClientError>,
+    ) -> Result<Vec<u8>, GcpCredentialError> {
         if !matches!(self.state, State::Enrolled(_)) {
-            return Err(CustodyProducerError::Unavailable);
+            return Err(GcpCredentialError::Request);
         }
-        self.attempt.gcp_credential_request(aggregate).map_err(CustodyProducerError::Preparation)
+        self.attempt
+            .gcp_credential_response(grant, aggregate, receipt, deadline, post)
+            .await
     }
     pub fn status(&self) -> CustodyProducerStatus {
         match &self.state {
@@ -450,6 +459,17 @@ impl CustodyRuntimeAttempt {
         self.state = State::PublicationRetained { _retained, record };
         Ok(channel)
     }
+    pub async fn cancel_and_wait_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(), CustodyProducerError> {
+        self.state = State::Terminal;
+        self.attempt
+            .cancel_and_wait_until(deadline)
+            .await
+            .map_err(CustodyProducerError::Preparation)
+    }
+
     pub async fn cancel_and_wait(&mut self) -> Result<(), CustodyProducerError> {
         self.state = State::Terminal;
         self.attempt
