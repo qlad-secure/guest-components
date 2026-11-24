@@ -1794,6 +1794,7 @@ dependencies = [
  "protos",
  "rand 0.10.2",
  "resource_uri",
+ "ring",
  "rstest",
  "serde",
  "serde_json",

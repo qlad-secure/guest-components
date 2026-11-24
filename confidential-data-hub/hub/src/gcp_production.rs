@@ -7,6 +7,9 @@
 //! Inputs retain their four-byte length and strict JSON. Public responses use
 //! the versioned ONB2 codec; generic Hub/AA/APF services are never initialized.
 
+mod archive_ack;
+#[cfg(test)]
+mod archive_ack_tests;
 #[path = "gcp_public_serial.rs"]
 pub mod public_serial;
 mod sandbox;
@@ -505,6 +508,7 @@ impl ReadyDiagnostic {
 struct PreparationConfig {
     version: u16,
     purpose: String,
+    collector_public_key: Option<[u8; 32]>,
     aggregate_issuer: String,
     as_policy_id: String,
     as_data_sha384: Option<String>,
@@ -531,6 +535,7 @@ impl PreparationConfig {
         let c: Self = checked(serde_json::from_slice(bytes))?;
         if c.version != 1
             || c.purpose != "qlad.execution-proof.gcp-preparation-config.v1"
+            || c.collector_public_key == Some([0; 32])
             || !(1..=8).contains(&c.kbs_addresses.len())
             || !(1..=8).contains(&c.registry_addresses.len())
             || !hash_syntax(&c.kbs_policy_sha384, 48)
@@ -1007,6 +1012,10 @@ async fn run_owned(embedded: EmbeddedRole, watchdog: Instant) -> Result<()> {
                     &grant_input.signed_grant,
                     &embedded,
                     management,
+                    config
+                        .collector_public_key
+                        .as_ref()
+                        .map(|key| (&grant, key)),
                 ),
             )
             .await
@@ -1069,6 +1078,7 @@ async fn finish_attempt(
     grant: &[u8],
     embedded: &EmbeddedRole,
     mut management: ManagementTransport,
+    archive_policy: Option<(&VerifiedLaunchGrant, &[u8; 32])>,
 ) -> Result<()> {
     checked(owner.enroll_receiver().await)?;
     let request = checked(owner.gcp_admission_request(aggregate, GcpAdmissionOperation::Redeem))?;
@@ -1085,15 +1095,23 @@ async fn finish_attempt(
             let input_error = || ReadyDiagnostic::rejected(ReadyStage::AdmissionInput);
             let admission = match input {
                 AdmissionControl::Receipt(receipt) => receipt,
-                AdmissionControl::Recovery { request_status: true } => {
-                    let status = owner.gcp_admission_request(aggregate, GcpAdmissionOperation::Status)
+                AdmissionControl::Recovery {
+                    request_status: true,
+                } => {
+                    let status = owner
+                        .gcp_admission_request(aggregate, GcpAdmissionOperation::Status)
                         .map_err(|_| input_error())?;
                     control.publish("admission_request", &serde_json::json!({
                         "guest_nonce": owner.challenge_nonce(), "recorder_request_json": status
                     })).await.map_err(|_| input_error())?;
-                    control.request::<AdmissionRequest>().await.map_err(|_| input_error())?
+                    control
+                        .request::<AdmissionRequest>()
+                        .await
+                        .map_err(|_| input_error())?
                 }
-                AdmissionControl::Recovery { request_status: false } => return Err(input_error()),
+                AdmissionControl::Recovery {
+                    request_status: false,
+                } => return Err(input_error()),
             };
             public_bytes(&admission.signed_authorization, CONTROL_BYTES)
                 .map_err(|_| ReadyDiagnostic::rejected(ReadyStage::AdmissionInput))?;
@@ -1193,10 +1211,18 @@ async fn finish_attempt(
         }
         None => execution.await?,
     };
+    let mut expected_ack = None;
     match publication.kind {
         PublicationKind::Export => {
             let file: File = fd.ok_or(Rejected)?.into();
             let bytes = checked(publication.read_export(&file))?;
+            if let Some((verified_grant, key)) = archive_policy {
+                expected_ack = Some(archive_ack::Expected::for_grant(
+                    verified_grant,
+                    key,
+                    &bytes,
+                )?);
+            }
             control
                 .publish(
                     "export",
@@ -1217,10 +1243,9 @@ async fn finish_attempt(
         }
         _ => return Err(Rejected),
     }
-    // The host sends Stop after archiving the terminal publication. For early
-    // sandbox, it also authorizes delivery of the terminal app status.
-    let stop: StopRequest = control.request().await?;
-    if !stop.stop {
+    if let Some(expected) = expected_ack {
+        await_archive_stop(control, &expected).await?;
+    } else if !control.request::<StopRequest>().await?.stop {
         return Err(Rejected);
     }
     let (sandbox_stopped, stop_deadline) = match sandbox {
@@ -1234,6 +1259,84 @@ async fn finish_attempt(
     send_packet(&mut channel, stop_deadline, &wire, None)
         .await
         .and(sandbox_stopped)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ArchiveControl {
+    Status {
+        request_archive_status: bool,
+    },
+    Qualification {
+        qualification_export_receipt: archive_ack::QualificationReceipt,
+    },
+    Deliver {
+        archive_receipt: archive_ack::Receipt,
+    },
+    Stop {
+        stop: bool,
+    },
+}
+
+async fn await_archive_stop(
+    control: &mut ControlIo,
+    expected: &archive_ack::Expected<'_>,
+) -> Result<()> {
+    let mut archived_pack: Option<String> = None;
+    let mut qualification_archived = false;
+    loop {
+        match control.request::<ArchiveControl>().await? {
+            ArchiveControl::Status {
+                request_archive_status: true,
+            } if !qualification_archived => {}
+            ArchiveControl::Qualification {
+                qualification_export_receipt,
+            } => {
+                let export = expected.verify_qualification(&qualification_export_receipt)?;
+                control
+                    .publish(
+                        "qualification-export-archived",
+                        &serde_json::json!({
+                            "attempt_id": expected.attempt, "export_sha384": export
+                        }),
+                    )
+                    .await?;
+                // A lost confirmation permits replay of the same signed receipt.
+                qualification_archived = true;
+                continue;
+            }
+            ArchiveControl::Deliver { archive_receipt } => {
+                let pack = expected.verify(&archive_receipt)?;
+                if archived_pack.as_deref().is_some_and(|first| first != pack) {
+                    return Err(Rejected);
+                }
+                archived_pack = Some(pack.to_owned());
+            }
+            ArchiveControl::Stop { stop: true }
+                if archived_pack.is_some() || qualification_archived =>
+            {
+                return Ok(())
+            }
+            _ => return Err(Rejected),
+        }
+        if let Some(pack) = &archived_pack {
+            control
+                .publish(
+                    "archive-acknowledged",
+                    &serde_json::json!({
+                        "attempt_id": expected.attempt, "pack_sha384": pack
+                    }),
+                )
+                .await?;
+        } else {
+            control
+                .publish(
+                    "archive-pending",
+                    &serde_json::json!({"attempt_id": expected.attempt}),
+                )
+                .await?;
+        }
+    }
 }
 
 async fn send_packet(
@@ -2201,7 +2304,7 @@ mod tests {
         }
     }
 
-    fn pipe() -> (OwnedFd, OwnedFd) {
+    pub(super) fn pipe() -> (OwnedFd, OwnedFd) {
         let mut fds = [-1; 2];
         // SAFETY: pipe2 writes exactly two new owned descriptors to this array.
         assert_eq!(

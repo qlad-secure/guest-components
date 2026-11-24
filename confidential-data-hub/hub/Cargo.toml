@@ -68,6 +68,7 @@ percent-encoding.workspace = true
 p256 = "0.13.2"
 prost = { workspace = true, optional = true }
 protos = { path = "../../protos", default-features = false, optional = true }
+ring = { workspace = true, optional = true }
 rand.workspace = true
 resource_uri.path = "../../attestation-agent/deps/resource_uri"
 serde.workspace = true
@@ -123,7 +124,7 @@ launch-preparation-offer = ["launch-preparation-erofs", "image-rs/launch-prepara
 launch-preparation-custody = ["launch-preparation-offer", "image-rs/launch-preparation-custody", "execution-proof-handoff/rootfs-custody"]
 launch-preparation-custody-native = ["launch-preparation-custody", "image-rs/launch-preparation-receive"]
 # Closed measured startup only; this binary never initializes the generic Hub.
-gcp-production = ["launch-preparation-runtime-gcp", "launch-preparation-custody", "kbs_protocol/launch-recorder-gcp-tdx", "execution-proof-handoff/gcp-startup", "execution-proof-client/https", "tokio/net", "dep:flate2"]
+gcp-production = ["dep:ring", "launch-preparation-runtime-gcp", "launch-preparation-custody", "kbs_protocol/launch-recorder-gcp-tdx", "execution-proof-handoff/gcp-startup", "execution-proof-client/https", "tokio/net", "dep:flate2"]
 
 # support aliyun stacks (KMS, ..)
 aliyun = ["kms/aliyun"]
