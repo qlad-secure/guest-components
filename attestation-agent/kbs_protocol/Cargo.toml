@@ -9,8 +9,8 @@ build = "build.rs"
 
 [dependencies]
 anyhow.workspace = true
-execution-proof-client = { path = "../../../execution-proof-prototype/client", optional = true }
-execution-proof-contract = { path = "../../../execution-proof-prototype/contract", optional = true }
+execution-proof-client = { workspace = true, optional = true }
+execution-proof-contract = { workspace = true, optional = true }
 legacy-kbs-types = { package = "kbs-types", version = "=0.15.0", optional = true }
 ring = { workspace = true, optional = true }
 async-trait.workspace = true

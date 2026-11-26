@@ -113,8 +113,18 @@ The `request` object has exactly the fields for the current phase:
    `phase: "export"`, or its unavailable result as `phase: "unproven"`.
    This export is an execution envelope; the external pack builder supplies
    independent snapshot, qualification and trusted policy-input archives.
-6. `stop: true` requests shutdown after publication. Errors also stop and reap
-   the owned management/Kata children and drain the preparation actor. The actor
+6. When archive receipt verification is enabled and the guest publishes an
+   export, send the signed collector receipt in `archive_receipt`. Wait for
+   `archive-acknowledged` and check the attempt ID and pack digest before sending
+   `{"stop": true}`. For a qualification export, send the signed
+   `qualification_export_receipt` and wait for `qualification-export-archived`
+   with the expected attempt ID and export digest. If the confirmation is lost,
+   resend the same receipt. The guest rejects Stop before it verifies a receipt.
+   If receipt verification is disabled or the guest reports `unproven`, send
+   `{"stop": true}` after publication.
+
+   Errors also stop and reap the owned management/Kata children and drain the
+   preparation actor. The actor
    and backing stay owned throughout publication, including after the completed
    custody channel is transferred back to the producer.
 
