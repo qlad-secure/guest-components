@@ -40,6 +40,10 @@ mod custody;
 pub use custody::{
     CustodyProducerError, CustodyProducerLimits, CustodyProducerStatus, CustodyRuntimeAttempt,
 };
+#[cfg(feature = "gcp-snp-publication")]
+pub(crate) use custody::{enroll_snp_receiver, finalize_measured_custody};
+#[cfg(feature = "gcp-production-snp")]
+pub(crate) use custody::finalize_encrypted_custody;
 #[cfg(not(feature = "launch-preparation-offer"))]
 type ActorCommand = ();
 #[cfg(feature = "launch-preparation-mount")]

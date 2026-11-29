@@ -68,6 +68,7 @@ required-features = ["bin"]
 launch-recorder = ["dep:execution-proof-client", "dep:execution-proof-contract", "dep:legacy-kbs-types", "dep:ring", "serde_json_canonicalizer", "rust-crypto", "crypto/mlkem"]
 launch-recorder-gcp = ["launch-recorder"]
 launch-recorder-gcp-tdx = ["launch-recorder-gcp", "attester/execution-quote-tdx"]
+launch-recorder-gcp-snp = ["launch-recorder-gcp", "attester/execution-quote-gcp-snp"]
 launch-recorder-tdx = ["launch-recorder", "attester/tdx-attester"]
 default = [
     "background_check",

@@ -43,6 +43,7 @@ pub(super) struct Expected<'a> {
     record: [u8; 48],
     public_key: &'a [u8; 32],
     qualification_export: Option<(&'a str, [u8; 48])>,
+    snp_pack: Option<[u8; 48]>,
 }
 
 impl<'a> Expected<'a> {
@@ -62,6 +63,24 @@ impl<'a> Expected<'a> {
             record: digest,
             public_key,
             qualification_export: None,
+            snp_pack: None,
+        })
+    }
+
+    #[cfg(feature = "gcp-production-snp")]
+    pub(super) fn for_snp(
+        attempt: &'a str,
+        key: &'a [u8; 32],
+        record: &ExecutionRecord,
+        pack: &[u8],
+    ) -> Result<Self> {
+        Ok(Self {
+            attempt,
+            event: record.event_id.clone(),
+            record: checked(record.sha384())?,
+            public_key: key,
+            qualification_export: None,
+            snp_pack: Some(Sha384::digest(pack).into()),
         })
     }
 
@@ -116,6 +135,9 @@ impl<'a> Expected<'a> {
             || s.attempt_id != self.attempt
             || s.event_id != self.event
             || raw48(&s.record_sha384)? != self.record
+            || self
+                .snp_pack
+                .is_some_and(|expected| raw48(&s.pack_sha384).ok() != Some(expected))
             || [
                 &s.pack_sha384,
                 &s.trust_sha384,

@@ -132,6 +132,34 @@ async fn archive_receipt_gates_stop_on_the_guest_control_stream() {
         &receipt,
     )
     .await;
+
+    #[cfg(feature = "gcp-production-snp")]
+    {
+        use sha2::{Digest, Sha384};
+
+        let key = signer.public_key().as_ref().try_into().unwrap();
+        let pack = b"protected SNP pack bytes";
+        let expected = archive_ack::Expected::for_snp("test", key, &typed, pack).unwrap();
+        let mut s = receipt["statement"].clone();
+        for (bytes, accepted) in [(pack.as_slice(), true), (b"foreign pack".as_slice(), false)] {
+            let hash: String = Sha384::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            s["pack_sha384"] = json!(hash);
+            let sorted: BTreeMap<String, Value> = serde_json::from_value(s.clone()).unwrap();
+            let mut message = b"execution-proof.collector.receipt.v1\0".to_vec();
+            serde_json::to_writer(&mut message, &sorted).unwrap();
+            let candidate =
+                json!({"statement":s,"signature":STANDARD.encode(signer.sign(&message))});
+            assert_eq!(
+                expected
+                    .verify(&serde_json::from_value(candidate).unwrap())
+                    .is_ok(),
+                accepted
+            );
+        }
+    }
 }
 
 #[tokio::test]

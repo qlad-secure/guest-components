@@ -124,7 +124,9 @@ launch-preparation-offer = ["launch-preparation-erofs", "image-rs/launch-prepara
 launch-preparation-custody = ["launch-preparation-offer", "image-rs/launch-preparation-custody", "execution-proof-handoff/rootfs-custody"]
 launch-preparation-custody-native = ["launch-preparation-custody", "image-rs/launch-preparation-receive"]
 # Closed measured startup only; this binary never initializes the generic Hub.
+gcp-snp-publication = ["launch-preparation-runtime-gcp", "launch-preparation-custody", "execution-proof-handoff/gcp-startup"]
 gcp-production = ["dep:ring", "launch-preparation-runtime-gcp", "launch-preparation-custody", "kbs_protocol/launch-recorder-gcp-tdx", "execution-proof-handoff/gcp-startup", "execution-proof-client/https", "tokio/net", "dep:flate2"]
+gcp-production-snp = ["gcp-production", "gcp-snp-publication", "kbs_protocol/launch-recorder-gcp-snp"]
 
 # support aliyun stacks (KMS, ..)
 aliyun = ["kms/aliyun"]

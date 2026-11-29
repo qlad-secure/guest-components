@@ -13,6 +13,8 @@ mod archive_ack_tests;
 #[path = "gcp_public_serial.rs"]
 pub mod public_serial;
 mod sandbox;
+#[cfg(feature = "gcp-production-snp")]
+mod snp;
 
 use sandbox::EarlySandbox;
 
@@ -678,7 +680,17 @@ pub fn run() -> Result<()> {
             .build(),
     )?;
     let watchdog = watchdog_deadline()?;
-    let result = runtime.block_on(run_owned(embedded, watchdog));
+    let result = runtime.block_on(async {
+        #[cfg(feature = "gcp-production-snp")]
+        if embedded.config().snp_role_policy_sha384.is_some() {
+            return snp::run(embedded, watchdog).await;
+        }
+        #[cfg(not(feature = "gcp-production-snp"))]
+        if embedded.core().leaves.iter().any(|leaf| leaf.path == "/onb17/policy/gcp-snp-role.json") {
+            return Err(Rejected);
+        }
+        run_owned(embedded, watchdog).await
+    });
     // Running blocking workers retain their own permit. On process exit a
     // stalled worker must not restart an unbounded wait in Runtime::drop.
     runtime.shutdown_background();
@@ -938,7 +950,12 @@ async fn run_owned(embedded: EmbeddedRole, watchdog: Instant) -> Result<()> {
             grant.binding().selected_manifest_sha256
         );
         let bound = sandbox
-            .bind(&plan, image_ref, &plan_input.effective_spec)
+            .bind(
+                &plan.container_id,
+                &plan.effective_spec_sha384,
+                image_ref,
+                &plan_input.effective_spec,
+            )
             .await;
         diagnostic_outcome(&mut control, bound).await?;
     }
@@ -1467,7 +1484,7 @@ async fn publish_control_ready(
     policy_bytes: &[u8],
     policy_sha384: &str,
 ) -> Result<(RuntimeFactory, RequiredCosignPolicy)> {
-    let registry = checked(TrustedRegistry::new(
+    let registry = trusted_registry(
         TrustedRegistryConfig {
             origin: p.registry_origin.clone(),
             repository: p.registry_repository.clone(),
@@ -1475,6 +1492,18 @@ async fn publish_control_ready(
             tls_ca_pem,
             bearer_token: None,
         },
+    )?;
+    let signature_policy = required_cosign_policy(policy_bytes, policy_sha384, &p.registry_repository)?;
+    let factory = checked(RuntimeFactory::new(registry, 1, PHASE_TIMEOUT))?;
+    control
+        .publish("control-ready", &serde_json::json!({}))
+        .await?;
+    Ok((factory, signature_policy))
+}
+
+fn trusted_registry(config: TrustedRegistryConfig) -> Result<TrustedRegistry> {
+    checked(TrustedRegistry::new(
+        config,
         RegistryIngressLimits {
             manifest_bytes: 1 << 20,
             blob_bytes: IMAGE_BYTES,
@@ -1484,11 +1513,18 @@ async fn publish_control_ready(
             read_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
         },
-    ))?;
-    let signature_policy = checked(RequiredCosignPolicy::new(
+    ))
+}
+
+fn required_cosign_policy(
+    policy_bytes: &[u8],
+    policy_sha384: &str,
+    repository: &str,
+) -> Result<RequiredCosignPolicy> {
+    checked(RequiredCosignPolicy::new(
         policy_bytes,
         policy_sha384,
-        &p.registry_repository,
+        repository,
         SignatureLimits {
             policy_bytes: CONTROL_BYTES,
             key_bytes: 4096,
@@ -1497,12 +1533,7 @@ async fn publish_control_ready(
             signature_bytes: 4096,
             json_depth: 16,
         },
-    ))?;
-    let factory = checked(RuntimeFactory::new(registry, 1, PHASE_TIMEOUT))?;
-    control
-        .publish("control-ready", &serde_json::json!({}))
-        .await?;
-    Ok((factory, signature_policy))
+    ))
 }
 
 struct RuntimeInputs {
@@ -1527,28 +1558,7 @@ fn runtime_config(
         effective_spec,
         parent,
     } = inputs;
-    let tool = embedded
-        .core()
-        .leaves
-        .iter()
-        .find(|l| l.path == p.erofs_builder_path && l.kind == ProducerLeafKind::HelperBinary)
-        .ok_or(Rejected)?;
-    let builder = checked(TrustedErofsBuilder::new(
-        checked(File::open(&tool.path))?,
-        raw48(&tool.sha384)?,
-        ErofsBuildLimits {
-            input: BuilderInputLimits {
-                tar_bytes: IMAGE_BYTES,
-                inodes: INODES,
-                live_file_bytes: IMAGE_BYTES,
-            },
-            output_bytes: IMAGE_BYTES,
-            tool_bytes: 32 << 20,
-            address_space_bytes: 512 << 20,
-            cpu_seconds: 60,
-            wall_time: Duration::from_secs(90),
-        },
-    ))?;
+    let builder = trusted_erofs_builder(embedded, &p.erofs_builder_path)?;
     let base = RuntimeAttemptConfig {
         admission: GcpGuestAdmissionConfig {
             grant: grant_expectations(c, b)?,
@@ -1630,6 +1640,31 @@ fn runtime_config(
         },
         builder,
     })
+}
+
+fn trusted_erofs_builder(embedded: &EmbeddedRole, path: &str) -> Result<TrustedErofsBuilder> {
+    let tool = embedded
+        .core()
+        .leaves
+        .iter()
+        .find(|l| l.path == path && l.kind == ProducerLeafKind::HelperBinary)
+        .ok_or(Rejected)?;
+    checked(TrustedErofsBuilder::new(
+        checked(File::open(&tool.path))?,
+        raw48(&tool.sha384)?,
+        ErofsBuildLimits {
+            input: BuilderInputLimits {
+                tar_bytes: IMAGE_BYTES,
+                inodes: INODES,
+                live_file_bytes: IMAGE_BYTES,
+            },
+            output_bytes: IMAGE_BYTES,
+            tool_bytes: 32 << 20,
+            address_space_bytes: 512 << 20,
+            cpu_seconds: 60,
+            wall_time: Duration::from_secs(90),
+        },
+    ))
 }
 
 struct StagingDirectory {

@@ -20,6 +20,9 @@ mod content;
 #[cfg(feature = "launch-preparation-runtime")]
 #[path = "launch_preparation/runtime.rs"]
 pub mod runtime;
+#[cfg(feature = "gcp-production-snp")]
+#[path = "launch_preparation/snp_oci.rs"]
+pub(crate) mod snp_oci;
 #[cfg(feature = "launch-preparation-content")]
 #[path = "launch_preparation/staging.rs"]
 mod staging;

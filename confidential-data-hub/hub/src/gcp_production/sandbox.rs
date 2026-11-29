@@ -5,7 +5,7 @@ use super::{
     receive_packet, send_packet, ControlIo, ManagementKey, ProductionRejected, ReadyDiagnostic,
     ReadyStage, Rejected, Result, FRAME_TIMEOUT,
 };
-use execution_proof_contract::gcp_startup::{GcpAttemptPlanV1, MAX_SPEC_BYTES};
+use execution_proof_contract::gcp_startup::MAX_SPEC_BYTES;
 use execution_proof_handoff::{
     fd_transport::FdExpectation,
     gcp_startup::{self, EmbeddedRole, ManagementRelayOwner},
@@ -74,15 +74,16 @@ impl EarlySandbox {
 
     pub(super) async fn bind(
         &mut self,
-        plan: &GcpAttemptPlanV1,
+        container_id: &str,
+        effective_spec_sha384: &str,
         image_ref: String,
         effective_spec: &[u8],
     ) -> std::result::Result<(), ReadyDiagnostic> {
         let rejected = |_| ReadyDiagnostic::rejected(ReadyStage::SandboxLifetime);
         require_candidate_plan(
             &self.candidate_id,
-            &plan.container_id,
-            &plan.effective_spec_sha384,
+            container_id,
+            effective_spec_sha384,
             effective_spec,
         )
         .map_err(rejected)?;
@@ -92,7 +93,7 @@ impl EarlySandbox {
         ))
         .map_err(rejected)?;
         let command = checked(serde_json::to_vec(&ParentCommand::Bind {
-            container_id: plan.container_id.clone(),
+            container_id: container_id.to_owned(),
             image_ref,
         }))
         .map_err(rejected)?;

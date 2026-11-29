@@ -95,6 +95,7 @@ all-attesters = [
 # generate TDX quotes with upstream kernels.
 tsm-report = ["tempfile"]
 tdx-attester = ["scroll", "tsm-report", "iocuddle", "zerocopy"]
+execution-quote-gcp-snp = ["tsm-report", "tss-esapi"]
 execution-quote-tdx = ["tdx-attester", "dep:libc"]
 tdx-attest-dcap-ioctls = ["tdx-attest-rs"]
 sgx-attester = ["occlum_dcap"]

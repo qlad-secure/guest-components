@@ -82,6 +82,8 @@ pub mod keypair;
 pub mod launch_recorder;
 #[cfg(feature = "launch-recorder-gcp")]
 pub mod gcp_launch_recorder;
+#[cfg(feature = "launch-recorder-gcp-snp")]
+pub mod gcp_snp_key_release;
 pub mod token_provider;
 
 pub use api::*;

@@ -8,8 +8,8 @@ use execution_proof_handoff::{
     fd_transport::{FdExpectation, SendOutcome, TransportError},
     rootfs_custody::{
         AdmissionBundle, AdmissionDescriptor, CustodyAnnouncement, CustodyError, FinalizedAck,
-        MAX_PROVENANCE_BYTES, PreparationProvenance, PreparationRecord, ProducerTransaction,
-        ProvenanceDescriptor, ValidatedReceipt,
+        PreparationRecord, ProducerTransaction, ProvenanceDescriptor, ValidatedReceipt,
+        MAX_PROVENANCE_BYTES,
     },
     startup::{Role, StartupBoundChannel},
 };
@@ -75,7 +75,7 @@ pub enum CustodyProducerStatus {
 pub(super) struct CustodyMaterial {
     announcement: CustodyAnnouncement,
     origin: OwnedFd,
-    provenance: PreparationProvenance,
+    inodes: u64,
     provenance_fd: SealedImageBytes,
     admission_fd: SealedImageBytes,
 }
@@ -111,7 +111,7 @@ impl PreparationAttempt {
         Ok(CustodyMaterial {
             announcement,
             origin,
-            provenance,
+            inodes: provenance.builder.inodes,
             provenance_fd,
             admission_fd,
         })
@@ -121,19 +121,22 @@ impl PreparationAttempt {
 enum State {
     Pending(StartupBoundChannel),
     Enrolled(StartupBoundChannel),
-    Active(Box<Active>),
+    Active(Box<Active<Box<Retained>>>),
     #[cfg(feature = "launch-preparation-runtime-gcp")]
-    PublicationRetained { _retained: Box<Retained>, record: PreparationRecord },
+    PublicationRetained {
+        _retained: Box<Retained>,
+        record: PreparationRecord,
+    },
     Terminal,
 }
-struct Active {
+struct Active<T> {
     channel: StartupBoundChannel,
     material: CustodyMaterial,
     transaction: ProducerTransaction,
     phase: CustodyProducerStatus,
     deadline: Instant,
     // Drop local aliases/channel before releasing the original worker keepalive.
-    _retained: Box<Retained>,
+    _retained: T,
 }
 
 pub struct CustodyRuntimeAttempt {
@@ -298,35 +301,10 @@ impl CustodyRuntimeAttempt {
         let deadline = Instant::now()
             .checked_add(self.attempt.resources.workflow_timeout)
             .ok_or(CustodyProducerError::InvalidLimits)?;
-        let packet = loop {
-            if Instant::now() >= deadline {
-                return Err(CustodyProducerError::Deadline);
-            }
-            if let Some(packet) = channel
-                .try_receive_bound(FdExpectation::None)
-                .map_err(CustodyProducerError::Transport)?
-            {
-                break packet;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        };
-        let wire = pending
-            .admission
-            .receiver_enrollment(packet, &channel)
-            .map_err(CustodyProducerError::Enrollment)?;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(CustodyProducerError::Deadline);
-            }
-            if channel
-                .try_send(&wire, None)
-                .map_err(CustodyProducerError::Transport)?
-                == SendOutcome::Sent
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        enroll(&mut channel, deadline, |packet, channel| {
+            pending.admission.receiver_enrollment(packet, channel)
+        })
+        .await?;
         self.attempt.state = RuntimeState::Pending(pending);
         self.state = State::Enrolled(channel);
         Ok(())
@@ -450,12 +428,24 @@ impl CustodyRuntimeAttempt {
     /// alive until explicit cancellation; no new offer or lease can be issued.
     #[cfg(feature = "launch-preparation-runtime-gcp")]
     pub fn take_completed_channel(&mut self) -> Result<StartupBoundChannel, CustodyProducerError> {
-        if !matches!(&self.state, State::Active(active) if active.phase == CustodyProducerStatus::Finalized) {
+        if !matches!(&self.state, State::Active(active) if active.phase == CustodyProducerStatus::Finalized)
+        {
             return Err(CustodyProducerError::Unavailable);
         }
-        let State::Active(active) = std::mem::replace(&mut self.state, State::Terminal) else { return Err(CustodyProducerError::Unavailable); };
-        let Active { channel, transaction, _retained, .. } = *active;
-        let record = transaction.committed().ok_or(CustodyProducerError::Unavailable)?.record.clone();
+        let State::Active(active) = std::mem::replace(&mut self.state, State::Terminal) else {
+            return Err(CustodyProducerError::Unavailable);
+        };
+        let Active {
+            channel,
+            transaction,
+            _retained,
+            ..
+        } = *active;
+        let record = transaction
+            .committed()
+            .ok_or(CustodyProducerError::Unavailable)?
+            .record
+            .clone();
         self.state = State::PublicationRetained { _retained, record };
         Ok(channel)
     }
@@ -494,7 +484,135 @@ impl Drop for CustodyRuntimeAttempt {
     }
 }
 
-impl Active {
+async fn enroll(
+    channel: &mut StartupBoundChannel,
+    deadline: Instant,
+    enrollment: impl FnOnce(
+        execution_proof_handoff::startup::StartupBoundPacket,
+        &StartupBoundChannel,
+    ) -> Result<Vec<u8>, ReceiverEnrollmentError>,
+) -> Result<(), CustodyProducerError> {
+    let packet = loop {
+        if Instant::now() >= deadline {
+            return Err(CustodyProducerError::Deadline);
+        }
+        if let Some(packet) = channel
+            .try_receive_bound(FdExpectation::None)
+            .map_err(CustodyProducerError::Transport)?
+        {
+            break packet;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    let wire = enrollment(packet, channel).map_err(CustodyProducerError::Enrollment)?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(CustodyProducerError::Deadline);
+        }
+        if channel
+            .try_send(&wire, None)
+            .map_err(CustodyProducerError::Transport)?
+            == SendOutcome::Sent
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[cfg(feature = "gcp-snp-publication")]
+pub(crate) async fn enroll_snp_receiver(
+    channel: &mut StartupBoundChannel,
+    gate: &GuestAdmissionGate,
+    deadline: Instant,
+) -> Result<(), CustodyProducerError> {
+    enroll(channel, deadline, |packet, channel| {
+        gate.receiver_enrollment(packet, channel)
+    })
+    .await
+}
+
+#[cfg(feature = "gcp-snp-publication")]
+pub(crate) async fn finalize_measured_custody(
+    channel: StartupBoundChannel,
+    rootfs: &execution_proof_handoff::gcp_snp_startup::MeasuredRootfs,
+    bytes: &[u8],
+    context: &execution_proof_handoff::admission::AcceptedAttemptContext,
+    admission: AdmissionBundle,
+    deadline: Instant,
+) -> anyhow::Result<StartupBoundChannel> {
+    let backing = rootfs.backing();
+    let origin = SealedImageBytes::from_bytes(bytes, backing.byte_len)?;
+    anyhow::ensure!(*origin.sha384() == backing.sha384 && origin.byte_len() == backing.byte_len);
+    finalize_snp_custody(channel, rootfs, &origin, context, admission, deadline).await
+}
+
+#[cfg(feature = "gcp-production-snp")]
+pub(crate) async fn finalize_encrypted_custody(
+    channel: StartupBoundChannel,
+    rootfs: &execution_proof_handoff::gcp_snp_startup::MeasuredRootfs,
+    origin: &image_rs::preparation::erofs_builder::VerifiedErofsBacking,
+    context: &execution_proof_handoff::admission::AcceptedAttemptContext,
+    admission: AdmissionBundle,
+    deadline: Instant,
+) -> anyhow::Result<StartupBoundChannel> {
+    let backing = rootfs.backing();
+    let summary = origin.summary();
+    anyhow::ensure!(
+        *summary.image_sha384() == backing.sha384
+            && summary.byte_len() == backing.byte_len
+            && summary.inodes() as u64 == rootfs.inodes(),
+        "prepared EROFS does not match measured SNP workload"
+    );
+    finalize_snp_custody(channel, rootfs, origin, context, admission, deadline).await
+}
+
+#[cfg(feature = "gcp-snp-publication")]
+async fn finalize_snp_custody(
+    channel: StartupBoundChannel,
+    rootfs: &execution_proof_handoff::gcp_snp_startup::MeasuredRootfs,
+    origin: &impl AsFd,
+    context: &execution_proof_handoff::admission::AcceptedAttemptContext,
+    admission: AdmissionBundle,
+    deadline: Instant,
+) -> anyhow::Result<StartupBoundChannel> {
+    use execution_proof_handoff::rootfs_offer::RootfsOfferDraft;
+
+    let backing = rootfs.backing();
+    let offer = RootfsOfferDraft::new(context, backing, backing.byte_len)?;
+    let provenance = rootfs.provenance(&offer)?;
+    let provenance_fd = SealedImageBytes::from_bytes(&provenance, MAX_PROVENANCE_BYTES as u64)?;
+    let admission_fd = SealedImageBytes::from_bytes(
+        &admission.encode(MAX_PROVENANCE_BYTES)?,
+        MAX_PROVENANCE_BYTES as u64,
+    )?;
+    let announcement = CustodyAnnouncement {
+        offer,
+        provenance_sha384: *provenance_fd.sha384(),
+        provenance_bytes: provenance_fd.byte_len(),
+    };
+    let transaction = ProducerTransaction::new(announcement.clone())?;
+    let mut active = Active {
+        channel,
+        material: CustodyMaterial {
+            announcement,
+            origin: origin.as_fd().try_clone_to_owned()?,
+            inodes: rootfs.inodes(),
+            provenance_fd,
+            admission_fd,
+        },
+        transaction,
+        phase: CustodyProducerStatus::SendingAdmission,
+        deadline,
+        _retained: (),
+    };
+    while active.advance()? != CustodyProducerStatus::Finalized {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Ok(active.channel)
+}
+
+impl<T> Active<T> {
     fn advance(&mut self) -> Result<CustodyProducerStatus, CustodyProducerError> {
         if self.phase != CustodyProducerStatus::Finalized && Instant::now() >= self.deadline {
             return Err(CustodyProducerError::Deadline);
@@ -543,7 +661,7 @@ impl Active {
                 {
                     let receipt = ValidatedReceipt::decode(packet.payload())
                         .map_err(CustodyProducerError::Protocol)?;
-                    if receipt.inodes != self.material.provenance.builder.inodes
+                    if receipt.inodes != self.material.inodes
                         || receipt.startup_binding_sha384 != self.channel.binding_commitment()
                     {
                         return Err(CustodyProducerError::Conflict);
