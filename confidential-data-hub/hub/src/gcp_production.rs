@@ -10,6 +10,12 @@
 mod archive_ack;
 #[cfg(test)]
 mod archive_ack_tests;
+#[cfg(feature = "azure-snp-production")]
+#[path = "gcp_production/azure_diagnostic.rs"]
+mod azure_diagnostic;
+#[cfg(feature = "azure-snp-production")]
+#[path = "gcp_production/azure_snp.rs"]
+mod azure_snp;
 #[path = "gcp_public_serial.rs"]
 pub mod public_serial;
 mod sandbox;
@@ -657,11 +663,42 @@ enum ManagementTransport {
     Sandbox(EarlySandbox),
 }
 
+/// Run the preparation role and return its fixed process exit status.
+pub fn run_preparation_process() -> std::process::ExitCode {
+    use std::process::ExitCode;
+
+    match std::panic::catch_unwind(run) {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        #[cfg(feature = "azure-snp-production")]
+        Ok(Err(ProductionRejected::WorkflowDeadline)) => {
+            azure_diagnostic::emit("PREPARATION_WORKFLOW_DEADLINE", None);
+            ExitCode::FAILURE
+        }
+        Ok(Err(_)) => {
+            #[cfg(feature = "azure-snp-production")]
+            azure_diagnostic::emit("PREPARATION_REJECTED", None);
+            ExitCode::FAILURE
+        }
+        Err(_) => {
+            #[cfg(feature = "azure-snp-production")]
+            azure_diagnostic::emit("PREPARATION_PANICKED", None);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// This process owns the async runtime and all children through shutdown. The
 /// launching thread also owns PDEATHSIG-sensitive role handles.
 pub fn run() -> Result<()> {
+    #[cfg(feature = "azure-snp-production")]
+    azure_diagnostic::emit("PREPARATION_ENTERED", None);
     // SAFETY: these prctl options take integer flags and no pointer arguments.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        #[cfg(feature = "azure-snp-production")]
+        azure_diagnostic::emit(
+            "DUMPABLE_REJECTED",
+            std::io::Error::last_os_error().raw_os_error(),
+        );
         return Err(Rejected);
     }
     let limit = libc::rlimit {
@@ -670,23 +707,48 @@ pub fn run() -> Result<()> {
     };
     // SAFETY: limit is a live, initialized rlimit for this process only.
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
+        #[cfg(feature = "azure-snp-production")]
+        azure_diagnostic::emit(
+            "CORE_LIMIT_REJECTED",
+            std::io::Error::last_os_error().raw_os_error(),
+        );
         return Err(Rejected);
     }
     // Authenticate actual immutable self and full inventory before keys or I/O.
+    #[cfg(not(feature = "azure-snp-production"))]
     let embedded = checked(gcp_startup::load_embedded(Role::Preparation))?;
+    #[cfg(feature = "azure-snp-production")]
+    let embedded = checked(gcp_startup::load_embedded_traced(
+        Role::Preparation,
+        azure_diagnostic::emit,
+    ))?;
+    #[cfg(feature = "azure-snp-production")]
+    azure_diagnostic::emit("EMBEDDED_ROLE_AUTHENTICATED", None);
     let runtime = checked(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build(),
     )?;
+    #[cfg(feature = "azure-snp-production")]
+    azure_diagnostic::emit("WATCHDOG_CHECK", None);
     let watchdog = watchdog_deadline()?;
     let result = runtime.block_on(async {
+        #[cfg(feature = "azure-snp-production")]
+        if execution_proof_handoff::azure_snp_startup::configured(&embedded) {
+            azure_diagnostic::emit("AZURE_CONTROL_SELECTED", None);
+            return azure_snp::run(embedded, watchdog).await;
+        }
         #[cfg(feature = "gcp-production-snp")]
         if embedded.config().snp_role_policy_sha384.is_some() {
             return snp::run(embedded, watchdog).await;
         }
         #[cfg(not(feature = "gcp-production-snp"))]
-        if embedded.core().leaves.iter().any(|leaf| leaf.path == "/onb17/policy/gcp-snp-role.json") {
+        if embedded
+            .core()
+            .leaves
+            .iter()
+            .any(|leaf| leaf.path == "/onb17/policy/gcp-snp-role.json")
+        {
             return Err(Rejected);
         }
         run_owned(embedded, watchdog).await
@@ -1736,30 +1798,54 @@ fn raw48(s: &str) -> Result<[u8; 48]> {
 
 /// AsyncFd uses owned duplicated nonblocking stdio descriptors. There is no
 /// Tokio stdin blocking thread to outlive cancellation or hold secret buffers.
-struct ControlIo {
-    input: AsyncFd<OwnedFd>,
-    output: AsyncFd<OwnedFd>,
-    _tty: TtyMode,
+enum ControlIo {
+    Serial {
+        input: AsyncFd<OwnedFd>,
+        output: AsyncFd<OwnedFd>,
+        _tty: TtyMode,
+    },
+    #[cfg(feature = "azure-snp-production")]
+    Azure(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
 }
 impl ControlIo {
     fn stdio() -> Result<Self> {
         // Disable echo before reading a TLS private key on the physical console.
         let tty = TtyMode::raw(0)?;
-        Ok(Self {
+        Ok(Self::Serial {
             input: async_descriptor(0)?,
             output: async_descriptor(1)?,
             _tty: tty,
         })
     }
+    async fn read_exact(&mut self, out: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Serial { input, .. } => read_exact(input, out).await,
+            #[cfg(feature = "azure-snp-production")]
+            Self::Azure(stream) => {
+                checked(tokio::io::AsyncReadExt::read_exact(stream, out).await)?;
+                Ok(())
+            }
+        }
+    }
+    async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::Serial { output, .. } => write_all(output, bytes).await,
+            #[cfg(feature = "azure-snp-production")]
+            Self::Azure(stream) => {
+                checked(tokio::io::AsyncWriteExt::write_all(stream, bytes).await)?;
+                checked(tokio::io::AsyncWriteExt::flush(stream).await)
+            }
+        }
+    }
     async fn request<T: DeserializeOwned>(&mut self) -> Result<T> {
         let mut length = [0; 4];
-        checked(timeout(FRAME_TIMEOUT, read_exact(&self.input, &mut length)).await)??;
+        checked(timeout(FRAME_TIMEOUT, self.read_exact(&mut length)).await)??;
         let size = u32::from_be_bytes(length) as usize;
         if size == 0 || size > INPUT_BYTES {
             return Err(Rejected);
         }
         let mut bytes = Zeroizing::new(vec![0; size]);
-        checked(timeout(FRAME_TIMEOUT, read_exact(&self.input, &mut bytes)).await)??;
+        checked(timeout(FRAME_TIMEOUT, self.read_exact(&mut bytes)).await)??;
         Request::decode(&bytes)
     }
     async fn publish<T: Serialize>(&mut self, phase: &str, publication: &T) -> Result<()> {
@@ -1773,8 +1859,8 @@ impl ControlIo {
         let budget = checked(public_serial::wire_budget(frame.wire.len()))?;
         checked(
             timeout(budget, async {
-                write_all(&self.output, &frame.header).await?;
-                write_all(&self.output, &frame.wire).await
+                self.write_all(&frame.header).await?;
+                self.write_all(&frame.wire).await
             })
             .await,
         )??;
@@ -2099,7 +2185,7 @@ mod tests {
         use std::io::Read;
         let (input, _writer) = pipe();
         let (reader, output) = pipe();
-        let mut control = ControlIo {
+        let mut control = ControlIo::Serial {
             input: AsyncFd::new(input).unwrap(),
             output: AsyncFd::new(output).unwrap(),
             _tty: TtyMode {
@@ -2417,7 +2503,7 @@ mod tests {
         let relay_input = relay.stdin.take().unwrap();
         let (input, _writer) = pipe();
         let (reader, output) = pipe();
-        let mut control = ControlIo {
+        let mut control = ControlIo::Serial {
             input: AsyncFd::new(input).unwrap(),
             output: AsyncFd::new(output).unwrap(),
             _tty: TtyMode {
@@ -2452,7 +2538,7 @@ mod tests {
     async fn assert_one_unproven_frame(diagnostic: impl Serialize + Copy) {
         let (input, writer) = pipe();
         let (reader, output) = pipe();
-        let mut io = ControlIo {
+        let mut io = ControlIo::Serial {
             input: AsyncFd::new(input).unwrap(),
             output: AsyncFd::new(output).unwrap(),
             _tty: TtyMode {
@@ -2687,7 +2773,8 @@ mod tests {
     async fn cancelling_blocked_diagnostic_drops_the_only_writer_without_retry() {
         let (input, writer) = pipe();
         let (reader, output) = pipe();
-        let mut io = ControlIo {
+        let output_fd = output.as_raw_fd();
+        let mut io = ControlIo::Serial {
             input: AsyncFd::new(input).unwrap(),
             output: AsyncFd::new(output).unwrap(),
             _tty: TtyMode {
@@ -2700,13 +2787,7 @@ mod tests {
         loop {
             // SAFETY: the output FD and public padding are live; a full pipe
             // returns EAGAIN because this descriptor is nonblocking.
-            let n = unsafe {
-                libc::write(
-                    io.output.as_raw_fd(),
-                    padding.as_ptr().cast(),
-                    padding.len(),
-                )
-            };
+            let n = unsafe { libc::write(output_fd, padding.as_ptr().cast(), padding.len()) };
             if n < 0 {
                 assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
                 break;
@@ -2799,7 +2880,7 @@ mod tests {
     async fn actual_async_pipe_frames_bound_length_handle_eof_and_emit_only_public_json() {
         let (input, writer) = pipe();
         let (reader, output) = pipe();
-        let mut io = ControlIo {
+        let mut io = ControlIo::Serial {
             input: AsyncFd::new(input).unwrap(),
             output: AsyncFd::new(output).unwrap(),
             _tty: TtyMode {
@@ -2841,7 +2922,7 @@ mod tests {
     async fn cancelled_publication_drops_the_only_writer_without_retry() {
         let (input, writer) = pipe();
         let (reader, output) = pipe();
-        let mut io = ControlIo {
+        let mut io = ControlIo::Serial {
             input: AsyncFd::new(input).unwrap(),
             output: AsyncFd::new(output).unwrap(),
             _tty: TtyMode {

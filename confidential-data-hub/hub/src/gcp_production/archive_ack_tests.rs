@@ -52,7 +52,7 @@ async fn exercise(key: &[u8; 32], export: &[u8], receipt: &Value) {
     for early_stop in [true, false] {
         let (input, writer) = super::tests::pipe();
         let (reader, output) = super::tests::pipe();
-        let mut control = ControlIo {
+        let mut control = ControlIo::Serial {
             input: AsyncFd::new(input).unwrap(),
             output: AsyncFd::new(output).unwrap(),
             _tty: TtyMode {
@@ -225,7 +225,7 @@ async fn qualification_archive_is_bound_to_the_experimental_grant_and_original_b
             assert!(wrong.verify_qualification(&ack).is_err());
             let (input, writer) = super::tests::pipe();
             let (reader, output) = super::tests::pipe();
-            let mut control = ControlIo {
+            let mut control = ControlIo::Serial {
                 input: AsyncFd::new(input).unwrap(),
                 output: AsyncFd::new(output).unwrap(),
                 _tty: TtyMode {

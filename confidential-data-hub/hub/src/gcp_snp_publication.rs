@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Preparation-side owner of the finalized SNP custody channel.
 use crate::launch_preparation::runtime::CustodyRuntimeAttempt;
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use execution_proof_contract::{
-    gcp_snp::session::{BootstrapCapture, BootstrapReceipt, HardwarePack},
     Signed,
+    gcp_snp::session::{BootstrapCapture, BootstrapReceipt, HardwarePack},
 };
 use execution_proof_handoff::{
     fd_transport::{FdExpectation, SendOutcome},
     gcp_snp_startup::{Launch, RolePolicy},
     gcp_startup::{EmbeddedRole, Publication, PublicationKind},
-    startup::{launch_kata_role, LaunchedRole, PinnedRoleExecutable, StartupBoundChannel},
+    startup::{LaunchedRole, PinnedRoleExecutable, StartupBoundChannel, launch_kata_role},
 };
 use std::{
     fs::File,
@@ -26,7 +26,6 @@ pub(crate) fn launch_snp_kata(
     launch: &Launch,
     timeout: Duration,
 ) -> Result<(StartupBoundChannel, LaunchedRole)> {
-    use execution_proof_contract::gcp_artifact::MAX_PRODUCER_LEAF_BYTES;
     launch.authenticate(
         role,
         policy,
@@ -34,6 +33,20 @@ pub(crate) fn launch_snp_kata(
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs(),
     )?;
+    launch_measured_kata(role, timeout, |executable| launch.command(executable))
+}
+
+pub(crate) fn launch_measured_kata(
+    role: &EmbeddedRole,
+    timeout: Duration,
+    command: impl FnOnce(
+        PinnedRoleExecutable,
+    ) -> std::result::Result<
+        execution_proof_handoff::startup::RoleCommand,
+        execution_proof_handoff::startup::StartupError,
+    >,
+) -> Result<(StartupBoundChannel, LaunchedRole)> {
+    use execution_proof_contract::gcp_artifact::MAX_PRODUCER_LEAF_BYTES;
     let pins = role.expected_startup();
     let executable = PinnedRoleExecutable::new(
         File::open(&role.config().kata_agent_path)?,
@@ -41,7 +54,7 @@ pub(crate) fn launch_snp_kata(
         MAX_PRODUCER_LEAF_BYTES,
     )?;
     Ok(launch_kata_role(
-        launch.command(executable)?,
+        command(executable)?,
         pins.own_executable_sha384,
         MAX_PRODUCER_LEAF_BYTES as usize,
         pins.boot_config_sha384,
@@ -113,14 +126,28 @@ impl SnpPublication {
         }
     }
     pub async fn bootstrap(&mut self) -> Result<BootstrapCapture> {
+        self.read_bootstrap().await?.context("missing bootstrap")
+    }
+
+    pub(crate) async fn read_bootstrap<T: serde::de::DeserializeOwned>(
+        &mut self,
+    ) -> Result<Option<T>> {
         ensure!(self.phase == Phase::Bootstrap, "unexpected SNP bootstrap");
         let (header, file) = self.receive().await?;
+        if header.kind == PublicationKind::Unproven {
+            self.phase = Phase::Done;
+            return Ok(None);
+        }
         let capture =
             serde_json::from_slice(&header.read_export(&file.context("missing bootstrap")?)?)?;
         self.phase = Phase::Receipt;
-        Ok(capture)
+        Ok(Some(capture))
     }
     pub async fn deliver_receipt(&mut self, receipt: &Signed<BootstrapReceipt>) -> Result<()> {
+        self.send_receipt(receipt).await
+    }
+
+    pub(crate) async fn send_receipt<T: serde::Serialize>(&mut self, receipt: &T) -> Result<()> {
         ensure!(self.phase == Phase::Receipt, "unexpected SNP receipt");
         let (header, file) = Publication::export(&serde_json::to_vec(receipt)?)?;
         self.send(header, Some(file)).await?;
@@ -128,6 +155,12 @@ impl SnpPublication {
         Ok(())
     }
     pub async fn execution(&mut self) -> Result<Option<HardwarePack>> {
+        self.read_execution().await
+    }
+
+    pub(crate) async fn read_execution<T: serde::de::DeserializeOwned>(
+        &mut self,
+    ) -> Result<Option<T>> {
         ensure!(self.phase == Phase::Execution, "unexpected SNP execution");
         let (header, file) = self.receive().await?;
         let pack = if header.kind == PublicationKind::Unproven {

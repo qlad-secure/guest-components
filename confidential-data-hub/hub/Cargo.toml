@@ -58,6 +58,7 @@ jose-jwk = "0.1.2"
 jose-jws = "0.1.2"
 kms = { path = "../kms", default-features = false, features = ["kbs"] }
 kbs_protocol = { path = "../../attestation-agent/kbs_protocol", default-features = false, features = ["launch-recorder"], optional = true }
+attester = { path = "../../attestation-agent/attester", default-features = false, optional = true }
 execution-proof-client = { workspace = true, optional = true }
 execution-proof-contract = { workspace = true, optional = true }
 execution-proof-handoff = { workspace = true, optional = true }
@@ -85,6 +86,7 @@ tokio = { workspace = true, features = [
     "rt-multi-thread",
     "sync",
 ] }
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"], optional = true }
 tonic = { workspace = true, optional = true }
 ttrpc = { workspace = true, features = ["async"], optional = true }
 uuid = { workspace = true, features = ["fast-rng", "v4"] }
@@ -126,6 +128,7 @@ launch-preparation-custody-native = ["launch-preparation-custody", "image-rs/lau
 # Closed measured startup only; this binary never initializes the generic Hub.
 gcp-snp-publication = ["launch-preparation-runtime-gcp", "launch-preparation-custody", "execution-proof-handoff/gcp-startup"]
 gcp-production = ["dep:ring", "launch-preparation-runtime-gcp", "launch-preparation-custody", "kbs_protocol/launch-recorder-gcp-tdx", "execution-proof-handoff/gcp-startup", "execution-proof-client/https", "tokio/net", "dep:flate2"]
+azure-snp-production = ["gcp-production-snp", "dep:tokio-rustls", "attester/execution-quote-azure-snp"]
 gcp-production-snp = ["gcp-production", "gcp-snp-publication", "kbs_protocol/launch-recorder-gcp-snp"]
 
 # support aliyun stacks (KMS, ..)
