@@ -16,6 +16,15 @@ use tracing::{debug, info};
 
 type UrlSafeBase64 = Base64<serde_with::base64::UrlSafe>;
 
+#[cfg(feature = "execution-quote-azure-snp")]
+mod maa;
+
+#[cfg(feature = "execution-quote-azure-snp")]
+pub use maa::ExecutionMaaClientExit;
+
+#[cfg(feature = "execution-quote-azure-snp")]
+pub const EXECUTION_MAA_SETTINGS_PATH: &str = "/onb17/policy/azure-maa-guest.json";
+
 pub fn detect_platform() -> bool {
     match is_snp_cvm() {
         Ok(is_snp) => is_snp,
@@ -115,6 +124,79 @@ fn get_evidence_sync(
     };
 
     Ok(serde_json::to_value(&evidence)?)
+}
+
+/// Collect v2 Azure evidence and the firmware TCG event log for measured boot.
+#[cfg(feature = "execution-quote-azure-snp")]
+pub fn execution_evidence(report_data: &[u8; 48]) -> Result<TeeEvidence> {
+    collect_execution_evidence(report_data, false).map(|(evidence, _)| evidence)
+}
+
+/// Collect the same evidence and ask AzureGuest to attest the just-minted HCL report.
+#[cfg(feature = "execution-quote-azure-snp")]
+pub fn execution_evidence_with_maa(report_data: &[u8; 48]) -> Result<TeeEvidence> {
+    let (evidence, maa_error) = collect_execution_evidence(report_data, true)?;
+    match maa_error {
+        Some(error) => Err(error),
+        None => Ok(evidence),
+    }
+}
+
+/// A public boot probe retains native SNP/TPM evidence if AzureGuest is unavailable.
+#[cfg(feature = "execution-quote-azure-snp")]
+pub fn execution_evidence_for_maa_diagnostic(
+    report_data: &[u8; 48],
+) -> Result<(TeeEvidence, Option<anyhow::Error>)> {
+    collect_execution_evidence(report_data, true)
+}
+
+#[cfg(feature = "execution-quote-azure-snp")]
+fn collect_execution_evidence(
+    report_data: &[u8; 48],
+    include_maa: bool,
+) -> Result<(TeeEvidence, Option<anyhow::Error>)> {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, URL_SAFE},
+    };
+    use std::{fs::File, io::Read, sync::Mutex};
+
+    // HCL user data is a shared NV index. Keep this operation one-at-a-time
+    // even if the async caller stops waiting for its blocking worker.
+    static EVIDENCE: Mutex<()> = Mutex::new(());
+    let _guard = EVIDENCE
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Azure execution evidence is busy or unavailable"))?;
+    const LIMIT: u64 = 1024 * 1024;
+    let mut log = Vec::new();
+    File::open("/sys/kernel/security/tpm0/binary_bios_measurements")
+        .context("open TPM firmware event log")?
+        .take(LIMIT + 1)
+        .read_to_end(&mut log)
+        .context("read TPM firmware event log")?;
+    anyhow::ensure!(
+        !log.is_empty() && log.len() as u64 <= LIMIT,
+        "firmware event log size"
+    );
+
+    let mut evidence = get_evidence_sync(report_data, None)?;
+    evidence["firmware_event_log"] = serde_json::Value::String(STANDARD.encode(log));
+    let maa_error = if include_maa {
+        (|| -> Result<()> {
+            let token = maa::guest_token(report_data)?;
+            let original_report = evidence["hcl_report"].as_str().context("HCL report")?;
+            anyhow::ensure!(
+                URL_SAFE.decode(original_report)? == vtpm::get_report()?,
+                "Azure MAA collection changed the HCL report"
+            );
+            evidence["maa_guest_jwt"] = serde_json::Value::String(token);
+            Ok(())
+        })()
+        .err()
+    } else {
+        None
+    };
+    Ok((evidence, maa_error))
 }
 
 #[async_trait::async_trait]
