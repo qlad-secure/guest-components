@@ -421,37 +421,18 @@ fn derive_operations(
     let mut operations = Vec::with_capacity(bound.plan.layers.len());
     let mut trusted_operations = Vec::with_capacity(bound.plan.layers.len());
     for (descriptor, layer) in manifest.layers.iter().zip(&bound.plan.layers) {
-        let (ordinal, packet_hash, ciphertext_hash) = select_packet(
+        let packet = select_packet(
             &descriptor.annotations,
             &material.profile.kms_key_version,
             &material.limits,
         )?;
-        if ordinal != layer.packet_ordinal
-            || packet_hash != layer.packet_sha384
-            || ciphertext_hash != layer.kms_ciphertext_sha384
+        if packet.ordinal != layer.packet_ordinal
+            || packet.packet_sha384 != layer.packet_sha384
+            || sha384(&packet.ciphertext) != layer.kms_ciphertext_sha384
             || digest_value(&descriptor.digest) != Some(layer.blob_sha256.as_str())
             || descriptor.size != layer.descriptor_size
             || descriptor.media_type != layer.media_type
         {
-            return Err(PreparationError::ScopeMismatch);
-        }
-        let encoded = descriptor
-            .annotations
-            .get(PACKET_ANNOTATION)
-            .and_then(|list| list.split(',').nth(ordinal))
-            .ok_or(PreparationError::InvalidPacket)?;
-        let bytes = canonical_base64(encoded, material.limits.packet_bytes)?;
-        let packet: Packet =
-            serde_json::from_slice(&bytes).map_err(|_| PreparationError::InvalidPacket)?;
-        let wrapped = canonical_base64(&packet.wrapped_data, material.limits.packet_bytes)?;
-        let wrapped = std::str::from_utf8(&wrapped).map_err(|_| PreparationError::InvalidPacket)?;
-        let kms_ciphertext = canonical_base64(
-            wrapped
-                .strip_prefix("gcp:")
-                .ok_or(PreparationError::UnsupportedProfile)?,
-            material.limits.kms_ciphertext_bytes,
-        )?;
-        if sha384(&kms_ciphertext) != layer.kms_ciphertext_sha384 {
             return Err(PreparationError::ScopeMismatch);
         }
         let public_options = descriptor
@@ -462,7 +443,7 @@ fn derive_operations(
         operations.push(SelectedOperation {
             original_index: layer.original_index,
             public_options,
-            kms_ciphertext,
+            kms_ciphertext: packet.ciphertext,
         });
         trusted_operations.push(TrustedGcpLayerOperation {
             layer_index: layer.original_index,

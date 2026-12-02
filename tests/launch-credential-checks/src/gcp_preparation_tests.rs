@@ -99,6 +99,47 @@ async fn attempt(manifest: &[u8], configured: PreparationLimits) -> PreparationA
 }
 
 #[tokio::test]
+async fn panoplia_v2_binds_the_packet_and_rejects_key_substitution() {
+    let ciphertext = [0x8d; 512];
+    let packet = json!({
+        "version": "0.1.0", "provider": "gcp", "kid": KEY,
+        "wrapped_data": STANDARD.encode(ciphertext),
+    });
+    let (mut m, config) = inputs(1);
+    let bytes = serde_json::to_vec(&packet).unwrap();
+    m["layers"][0]["annotations"][PACKET_KEY] = STANDARD.encode(&bytes).into();
+    let (manifest, config_bytes) = encode(m.clone(), config.clone());
+    let mut valid = attempt(&manifest, limits()).await;
+    valid.bind_manifest(&manifest, &config_bytes).unwrap();
+    let plan = valid.manifest_plan().unwrap();
+    assert_eq!(plan.layers()[0].packet_sha384(), hash384(&bytes));
+    assert_eq!(
+        plan.layers()[0].kms_ciphertext_sha384(),
+        hash384(&ciphertext)
+    );
+
+    for (field, value) in [
+        ("kid", KEY.replace("/1", "/2")),
+        ("provider", "other".into()),
+        ("version", "0.2.0".into()),
+        ("iv", String::new()),
+    ] {
+        let mut changed = packet.clone();
+        changed[field] = value.into();
+        m["layers"][0]["annotations"][PACKET_KEY] = STANDARD
+            .encode(serde_json::to_vec(&changed).unwrap())
+            .into();
+        let (manifest, config_bytes) = encode(m.clone(), config.clone());
+        let mut rejected = attempt(&manifest, limits()).await;
+        assert!(
+            rejected.bind_manifest(&manifest, &config_bytes).is_err(),
+            "{field}"
+        );
+        assert!(rejected.manifest_plan().is_err());
+    }
+}
+
+#[tokio::test]
 async fn actual_raw_manifest_and_config_bind_original_duplicate_descriptors_once() {
     let (manifest, config) = inputs(2);
     let (manifest, config) = encode(manifest, config);

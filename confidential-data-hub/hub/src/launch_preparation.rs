@@ -475,12 +475,78 @@ struct RootFs {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Packet {
-    kid: String,
-    wrapped_data: String,
-    iv: String,
-    wrap_type: String,
+#[serde(untagged, deny_unknown_fields)]
+enum Packet {
+    Legacy {
+        kid: String,
+        wrapped_data: String,
+        iv: String,
+        wrap_type: String,
+    },
+    V2 {
+        version: String,
+        provider: String,
+        kid: String,
+        wrapped_data: String,
+    },
+}
+
+impl Packet {
+    fn into_gcp_operation(
+        self,
+        limits: &PreparationLimits,
+    ) -> Result<(String, Vec<u8>), PreparationError> {
+        match self {
+            Self::V2 {
+                version,
+                provider,
+                kid,
+                wrapped_data,
+            } => {
+                if version != "0.1.0" || provider != "gcp" {
+                    return Err(PreparationError::UnsupportedProfile);
+                }
+                Ok((
+                    kid,
+                    canonical_base64(&wrapped_data, limits.kms_ciphertext_bytes)?,
+                ))
+            }
+            Self::Legacy {
+                kid,
+                wrapped_data,
+                iv,
+                wrap_type,
+            } => {
+                if wrap_type != "KMS-DIRECT" || !iv.is_empty() {
+                    return Err(PreparationError::UnsupportedProfile);
+                }
+                let escaped = kid
+                    .strip_prefix(KID_PREFIX)
+                    .ok_or(PreparationError::InvalidPacket)?;
+                let key = percent_decode_str(escaped)
+                    .decode_utf8()
+                    .map_err(|_| PreparationError::InvalidPacket)?;
+                if utf8_percent_encode(&key, KID_ESCAPES).to_string() != escaped {
+                    return Err(PreparationError::InvalidPacket);
+                }
+                let wrapped = canonical_base64(&wrapped_data, limits.packet_bytes)?;
+                let encoded = std::str::from_utf8(&wrapped)
+                    .map_err(|_| PreparationError::InvalidPacket)?
+                    .strip_prefix("gcp:")
+                    .ok_or(PreparationError::UnsupportedProfile)?;
+                Ok((
+                    key.into_owned(),
+                    canonical_base64(encoded, limits.kms_ciphertext_bytes)?,
+                ))
+            }
+        }
+    }
+}
+
+struct SelectedPacket {
+    ordinal: usize,
+    packet_sha384: String,
+    ciphertext: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -548,7 +614,7 @@ fn bind_metadata(
             return Err(PreparationError::InvalidConfig);
         }
         validate_public_options(&layer.annotations, limits)?;
-        let (packet_ordinal, packet_sha384, kms_ciphertext_sha384) = select_packet(
+        let packet = select_packet(
             &layer.annotations,
             &material.profile.kms_key_version,
             limits,
@@ -559,9 +625,9 @@ fn bind_metadata(
             descriptor_size: layer.size,
             media_type: layer.media_type,
             expected_diff_id: diff_id,
-            packet_ordinal,
-            packet_sha384,
-            kms_ciphertext_sha384,
+            packet_ordinal: packet.ordinal,
+            packet_sha384: packet.packet_sha384,
+            kms_ciphertext_sha384: sha384(&packet.ciphertext),
         });
     }
     Ok(BoundManifestPlan {
@@ -582,7 +648,7 @@ fn select_packet(
     annotations: &BTreeMap<String, String>,
     expected_key: &str,
     limits: &PreparationLimits,
-) -> Result<(usize, String, String), PreparationError> {
+) -> Result<SelectedPacket, PreparationError> {
     if annotations.keys().any(|key| {
         key.starts_with("org.opencontainers.image.enc.keys.") && key != PACKET_ANNOTATION
     }) {
@@ -599,31 +665,19 @@ fn select_packet(
         let bytes = canonical_base64(encoded, limits.packet_bytes)?;
         let packet: Packet =
             serde_json::from_slice(&bytes).map_err(|_| PreparationError::InvalidPacket)?;
-        if packet.wrap_type != "KMS-DIRECT" || !packet.iv.is_empty() {
-            return Err(PreparationError::UnsupportedProfile);
-        }
-        let escaped = packet
-            .kid
-            .strip_prefix(KID_PREFIX)
-            .ok_or(PreparationError::InvalidPacket)?;
-        let key = percent_decode_str(escaped)
-            .decode_utf8()
-            .map_err(|_| PreparationError::InvalidPacket)?;
-        if utf8_percent_encode(&key, KID_ESCAPES).to_string() != escaped || !key_version(&key, None)
-        {
+        let (key, ciphertext) = packet.into_gcp_operation(limits)?;
+        if !key_version(&key, None) {
             return Err(PreparationError::InvalidPacket);
         }
-        let wrapped = canonical_base64(&packet.wrapped_data, limits.packet_bytes)?;
-        let wrapped = std::str::from_utf8(&wrapped).map_err(|_| PreparationError::InvalidPacket)?;
-        let encoded_ciphertext = wrapped
-            .strip_prefix("gcp:")
-            .ok_or(PreparationError::UnsupportedProfile)?;
-        let ciphertext = canonical_base64(encoded_ciphertext, limits.kms_ciphertext_bytes)?;
         if key == expected_key {
             if selected.is_some() {
                 return Err(PreparationError::InvalidPacket);
             }
-            selected = Some((ordinal, sha384(&bytes), sha384(&ciphertext)));
+            selected = Some(SelectedPacket {
+                ordinal,
+                packet_sha384: sha384(&bytes),
+                ciphertext,
+            });
         }
     }
     selected.ok_or(PreparationError::InvalidPacket)

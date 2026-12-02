@@ -73,8 +73,13 @@ fn tar_bytes() -> Vec<u8> {
 }
 
 fn packet(key: &str, ciphertext: &[u8]) -> String {
-    STANDARD.encode(serde_json::to_vec(&json!({"kid":format!("kbs:///default/key/{}",key.replace('/',"%2F")),
-        "wrapped_data":STANDARD.encode(format!("gcp:{}",STANDARD.encode(ciphertext))),"iv":"","wrap_type":"KMS-DIRECT"})).unwrap())
+    STANDARD.encode(
+        serde_json::to_vec(&json!({
+            "version": "0.1.0", "provider": "gcp", "kid": key,
+            "wrapped_data": STANDARD.encode(ciphertext),
+        }))
+        .unwrap(),
+    )
 }
 
 pub(crate) struct ContentFixture {

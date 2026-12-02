@@ -37,7 +37,7 @@ failure/cancellation guards without invoking SDK decryption or Cloud KMS.
 The optional `launch-preparation` feature imports CDH's metadata-binding module.
 Its signed gate/RSA fixtures bind the digest of raw manifest bytes,
 config digest/size, original descriptor indices (including duplicates), and a
-strict v1 KMS-DIRECT GCP packet selection. The owned context/credential cannot be
+strict selection of GCP KMS-DIRECT or Panoplia V2 packets. The owned context/credential cannot be
 exported by this module; retry returns metadata only, and error/conflict/cancel
 is terminal. This profile selects one GCP operation per encrypted descriptor
 occurrence. Layer count and operation caps are configured separately, with a
