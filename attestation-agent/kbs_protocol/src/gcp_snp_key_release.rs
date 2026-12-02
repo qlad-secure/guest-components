@@ -8,7 +8,10 @@ use execution_proof_contract::{
     bootstrap::{verify_bootstrap_challenge, BootstrapChallenge, VerifiedTenantIntent},
     gcp_bootstrap::{GcpBootstrapBinding, GCP_BOOTSTRAP_BINDING_PURPOSE, GCP_BOOTSTRAP_VERSION},
     gcp_snp::{
-        key_release::{KeyReleaseAuthorization, KeyReleaseRequest, KeyReleaseResponse},
+        key_release::{
+            KeyReleaseAuthorization, KeyReleaseDelivery, KeyReleaseProfile, KeyReleaseRequest,
+            KeyReleaseResponse,
+        },
         session::{BootstrapCapture, KeyReleaseEvidence, Trust},
         shielded_quote_nonce,
         wire::{fixed_hex, Evidence},
@@ -27,9 +30,75 @@ use zeroize::Zeroizing;
 /// Retained across retries. Neither the private unwrap key nor the clear
 /// resource is part of the public preparation capture or custody evidence.
 pub struct PreparationKey {
-    key: TeeKeyPair,
-    recipient: TeePubKey,
+    recipient: ReleaseRecipient,
     capture: BootstrapCapture,
+}
+
+/// Attempt-local RSA key used by measured SNP preparation roles.
+pub struct ReleaseRecipient {
+    key: TeeKeyPair,
+    public: TeePubKey,
+    sha384: String,
+}
+
+impl ReleaseRecipient {
+    pub fn generate() -> Result<Self> {
+        let key = TeeKeyPair::new_with_algorithm(TeeKeyAlgorithm::RsaOaep256)?;
+        let public = key.export_pubkey()?;
+        let sha384 = hash(&serde_json_canonicalizer::to_vec(&public)?);
+        Ok(Self {
+            key,
+            public,
+            sha384,
+        })
+    }
+
+    pub fn sha384(&self) -> &str {
+        &self.sha384
+    }
+
+    /// The caller first authenticates the authorization against its live attempt.
+    pub fn request(
+        &self,
+        authorization: Signed<KeyReleaseAuthorization>,
+    ) -> Result<AuthenticatedKeyRequest> {
+        ensure!(
+            self.sha384 == authorization.statement.keywrap_sha384,
+            "SNP preparation recipient mismatch"
+        );
+        Ok(AuthenticatedKeyRequest(KeyReleaseRequest {
+            authorization,
+            recipient: self.public.clone(),
+        }))
+    }
+
+    pub fn open(
+        self,
+        profile: KeyReleaseProfile,
+        request: AuthenticatedKeyRequest,
+        response: KeyReleaseResponse,
+        now: u64,
+    ) -> Result<(
+        Zeroizing<Vec<u8>>,
+        Signed<KeyReleaseAuthorization>,
+        Signed<KeyReleaseDelivery>,
+    )> {
+        let auth = &request.0.authorization.statement;
+        auth.validity.check_at(now)?;
+        ensure!(
+            self.sha384 == auth.keywrap_sha384,
+            "SNP preparation recipient mismatch"
+        );
+        response.verify_for(profile, auth, &auth.policy.kbs_proof_public_key)?;
+        let jwe = serde_json::from_slice(&response.jwe)?;
+        let plaintext = Zeroizing::new(self.key.decrypt_gcp_credential_response(jwe)?);
+        ensure!(
+            !plaintext.is_empty()
+                && plaintext.len() <= execution_proof_contract::credential::MAX_CREDENTIAL_BYTES,
+            "SNP released key has an invalid size"
+        );
+        Ok((plaintext, request.0.authorization, response.receipt))
+    }
 }
 
 pub struct AuthenticatedKeyRequest(KeyReleaseRequest<TeePubKey>);
@@ -67,9 +136,8 @@ impl PreparationKey {
                 && (1..=16384).contains(&ak_intermediate_der.len()),
             "SNP preparation challenge mismatch"
         );
-        let key = TeeKeyPair::new_with_algorithm(TeeKeyAlgorithm::RsaOaep256)?;
-        let recipient = key.export_pubkey()?;
-        let keywrap_key_sha384 = hash(&serde_json_canonicalizer::to_vec(&recipient)?);
+        let recipient = ReleaseRecipient::generate()?;
+        let keywrap_key_sha384 = recipient.sha384().to_owned();
         let rng = SystemRandom::new();
         let pair = Ed25519KeyPair::generate_pkcs8(&rng)
             .map_err(|_| anyhow!("SNP preparation signing key generation failed"))?;
@@ -118,11 +186,7 @@ impl PreparationKey {
             },
         };
         capture.possession_signature = hex(signer.sign(&capture.possession_bytes()?).as_ref());
-        Ok(Self {
-            key,
-            recipient,
-            capture,
-        })
+        Ok(Self { recipient, capture })
     }
 
     pub fn capture(&self) -> &BootstrapCapture {
@@ -162,10 +226,7 @@ impl PreparationKey {
             self.capture.context(report_id)? == auth.preparation_context_sha384,
             "SNP preparation context mismatch"
         );
-        Ok(AuthenticatedKeyRequest(KeyReleaseRequest {
-            authorization,
-            recipient: self.recipient.clone(),
-        }))
+        self.recipient.request(authorization)
     }
 
     pub fn open(
@@ -174,27 +235,15 @@ impl PreparationKey {
         response: KeyReleaseResponse,
         now: u64,
     ) -> Result<(Zeroizing<Vec<u8>>, KeyReleaseEvidence)> {
-        let request = request.0;
-        let auth = &request.authorization.statement;
-        auth.validity.check_at(now)?;
-        ensure!(
-            self.capture.binding.keywrap_key_sha384 == auth.keywrap_sha384,
-            "SNP preparation recipient mismatch"
-        );
-        response.verify(auth, &auth.policy.kbs_proof_public_key)?;
-        let jwe = serde_json::from_slice(&response.jwe)?;
-        let plaintext = Zeroizing::new(self.key.decrypt_gcp_credential_response(jwe)?);
-        ensure!(
-            !plaintext.is_empty()
-                && plaintext.len() <= execution_proof_contract::credential::MAX_CREDENTIAL_BYTES,
-            "SNP released key has an invalid size"
-        );
+        let (plaintext, authorization, delivery) =
+            self.recipient
+                .open(KeyReleaseProfile::Gcp, request, response, now)?;
         Ok((
             plaintext,
             KeyReleaseEvidence {
                 preparation: self.capture,
-                authorization: request.authorization,
-                delivery: response.receipt,
+                authorization,
+                delivery,
             },
         ))
     }

@@ -556,6 +556,15 @@ pub(crate) async fn finalize_encrypted_custody(
     admission: AdmissionBundle,
     deadline: Instant,
 ) -> anyhow::Result<StartupBoundChannel> {
+    verify_encrypted_backing(rootfs, origin)?;
+    finalize_snp_custody(channel, rootfs, origin, context, admission, deadline).await
+}
+
+#[cfg(feature = "gcp-production-snp")]
+pub(crate) fn verify_encrypted_backing(
+    rootfs: &execution_proof_handoff::gcp_snp_startup::MeasuredRootfs,
+    origin: &image_rs::preparation::erofs_builder::VerifiedErofsBacking,
+) -> anyhow::Result<()> {
     let backing = rootfs.backing();
     let summary = origin.summary();
     anyhow::ensure!(
@@ -564,7 +573,7 @@ pub(crate) async fn finalize_encrypted_custody(
             && summary.inodes() as u64 == rootfs.inodes(),
         "prepared EROFS does not match measured SNP workload"
     );
-    finalize_snp_custody(channel, rootfs, origin, context, admission, deadline).await
+    Ok(())
 }
 
 #[cfg(feature = "gcp-snp-publication")]

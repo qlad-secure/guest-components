@@ -79,6 +79,39 @@ impl EarlySandbox {
         image_ref: String,
         effective_spec: &[u8],
     ) -> std::result::Result<(), ReadyDiagnostic> {
+        let command = ParentCommand::Bind {
+            container_id: container_id.to_owned(),
+            image_ref,
+        };
+        self.bind_command(container_id, effective_spec_sha384, effective_spec, command)
+            .await
+    }
+
+    #[cfg(feature = "azure-snp-production")]
+    pub(super) async fn bind_pod(
+        &mut self,
+        container_id: &str,
+        effective_spec_sha384: &str,
+        image_ref: String,
+        effective_spec: &[u8],
+        pod: execution_proof_handoff::sandbox_gateway::PodAlias,
+    ) -> std::result::Result<(), ReadyDiagnostic> {
+        let command = ParentCommand::BindAzurePod {
+            container_id: container_id.to_owned(),
+            image_ref,
+            pod,
+        };
+        self.bind_command(container_id, effective_spec_sha384, effective_spec, command)
+            .await
+    }
+
+    async fn bind_command(
+        &mut self,
+        container_id: &str,
+        effective_spec_sha384: &str,
+        effective_spec: &[u8],
+        command: ParentCommand,
+    ) -> std::result::Result<(), ReadyDiagnostic> {
         let rejected = |_| ReadyDiagnostic::rejected(ReadyStage::SandboxLifetime);
         require_candidate_plan(
             &self.candidate_id,
@@ -92,11 +125,7 @@ impl EarlySandbox {
             MAX_SPEC_BYTES,
         ))
         .map_err(rejected)?;
-        let command = checked(serde_json::to_vec(&ParentCommand::Bind {
-            container_id: container_id.to_owned(),
-            image_ref,
-        }))
-        .map_err(rejected)?;
+        let command = checked(serde_json::to_vec(&command)).map_err(rejected)?;
         match self
             .command_event(&command, Some(spec.as_fd()), ReadyStage::SandboxLifetime)
             .await?

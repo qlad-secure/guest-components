@@ -124,11 +124,10 @@ pub(super) async fn connect(role: &EmbeddedRole) -> Result<ControlIo> {
     // bounds a stalled platform TPM operation after a connection is dropped.
     mark("TPM_EVIDENCE_STARTED", None);
     let evidence = checked(
-        tokio::task::spawn_blocking(move || match (diagnostic, include_maa) {
-            (true, true) => attester::az_snp_vtpm::execution_evidence_for_maa_diagnostic(&report),
-            (false, true) => attester::az_snp_vtpm::execution_evidence_with_maa(&report)
-                .map(|evidence| (evidence, None)),
-            (_, false) => {
+        tokio::task::spawn_blocking(move || {
+            if include_maa {
+                attester::az_snp_vtpm::execution_evidence_for_maa_diagnostic(&report)
+            } else {
                 attester::az_snp_vtpm::execution_evidence(&report).map(|evidence| (evidence, None))
             }
         })
@@ -148,6 +147,10 @@ pub(super) async fn connect(role: &EmbeddedRole) -> Result<ControlIo> {
             );
         } else {
             mark("MAA_EVIDENCE_UNAVAILABLE", None);
+        }
+        // Native-only evidence remains limited to the public diagnostic profile.
+        if !diagnostic {
+            return Err(Rejected);
         }
     }
     let evidence_json = checked(serde_json::to_vec(&evidence))?;

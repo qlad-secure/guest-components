@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Measured GCP SNP startup with an immutable workload rootfs.
-mod encrypted;
+pub(super) mod encrypted;
 
 use super::{
     after_child_cleanup, archive_ack, await_archive_stop, before_watchdog, checked, gcp_startup,
@@ -50,8 +50,8 @@ struct ReceiptRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ManagementRequest {
-    management_tls_private_key_pem: ManagementKey,
+pub(super) struct ManagementRequest {
+    pub(super) management_tls_private_key_pem: ManagementKey,
 }
 
 #[derive(Deserialize)]
@@ -130,7 +130,11 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
         if grant.grant_digest() != checked(cfg.expected_grant.digest_sha384())? {
             return Err(Rejected);
         }
-        checked(verify_policy_aggregate(&input.signed_aggregate, &grant, &cfg.aggregate))?;
+        checked(verify_policy_aggregate(
+            &input.signed_aggregate,
+            &grant,
+            &cfg.aggregate,
+        ))?;
     } else if !input.signed_grant.is_empty() || !input.signed_aggregate.is_empty() {
         return Err(Rejected);
     }
@@ -181,7 +185,12 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
         (rootfs, Rootfs::Bundled(bytes))
     };
     let (_, config) = checked(input.launch.authenticate(&embedded, &policy, self::now()?))?;
-    let delivery = input.launch.session.key_release.as_ref().map(|key| &key.delivery);
+    let delivery = input
+        .launch
+        .session
+        .key_release
+        .as_ref()
+        .map(|key| &key.delivery);
     let gate = match config {
         Admission::Legacy(config) => checked(GuestAdmissionGate::new(config))?,
         Admission::Pod(config) => {
@@ -270,7 +279,7 @@ struct PublicationInputs<'a> {
     archive: Option<(&'a str, &'a [u8; 32])>,
 }
 
-enum Rootfs {
+pub(super) enum Rootfs {
     Bundled(Vec<u8>),
     Encrypted(VerifiedErofsBacking),
 }

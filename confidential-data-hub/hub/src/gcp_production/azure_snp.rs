@@ -1,19 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Preparation and publication for the measured Azure SNP Compute profile.
+use super::snp::{encrypted, Rootfs};
 use super::*;
 use crate::{
     gcp_snp_publication::{launch_measured_kata, SnpPublication},
-    launch_preparation::runtime::{enroll_snp_receiver, finalize_measured_custody},
+    launch_preparation::runtime::{
+        enroll_snp_receiver, finalize_encrypted_custody, finalize_measured_custody,
+        verify_encrypted_backing,
+    },
 };
+use execution_proof_client::gcp::https::GcpLaunchRoute;
 use execution_proof_contract::{
-    azure_snp::{BootstrapCapture, BootstrapReceipt, HardwarePack},
+    azure_snp::{
+        key_release::{verify_authorization, Evidence, PreparationCapture, Proof},
+        BootstrapCapture, BootstrapReceipt, HardwarePack,
+    },
+    bootstrap::VerifiedTenantIntent,
+    gcp_snp::key_release::KeyReleaseProfile,
     policy_receipt::verify_policy_aggregate,
     verify_launch_grant, Signed,
 };
 use execution_proof_handoff::{
-    admission::GuestAdmissionGate, azure_snp_startup::Launch, rootfs_custody::AdmissionBundle,
+    admission::GuestAdmissionGate,
+    azure_snp_startup::{measured_azure_boot_id, Launch},
+    gcp_snp_startup::RolePolicy,
+    rootfs_custody::AdmissionBundle,
     startup::StartupError,
 };
+use image_rs::preparation::erofs_builder::VerifiedErofsBacking;
+use kbs_protocol::gcp_snp_key_release::ReleaseRecipient;
 use serde_json::json;
 
 #[path = "azure_control.rs"]
@@ -23,9 +38,25 @@ mod control_transport;
 #[serde(deny_unknown_fields)]
 struct Capsule {
     launch: Launch,
+    // Private APF bytes include TLS enrollment. Never publish them in proof data.
+    forwarder_config: Option<PrivateForwarder>,
     signed_grant: Vec<u8>,
     signed_aggregate: Vec<u8>,
     management_tls_private_key_pem: Option<ManagementKey>,
+}
+
+struct PrivateForwarder(Zeroizing<Vec<u8>>);
+
+impl<'de> Deserialize<'de> for PrivateForwarder {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let bytes = Zeroizing::new(String::deserialize(d)?.into_bytes());
+        if bytes.is_empty() || bytes.len() > 128 << 10 {
+            return Err(serde::de::Error::custom(
+                "invalid forwarder configuration length",
+            ));
+        }
+        Ok(Self(bytes))
+    }
 }
 
 pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
@@ -37,20 +68,40 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
         azure_diagnostic::control("PUBLIC_BOOT_COMPLETE", None);
         return Ok(());
     }
+    let mut sandbox = if role.sandbox_gateway_enabled() {
+        if !checked(execution_proof_handoff::azure_snp_startup::pod_gateway(
+            &role,
+        ))? {
+            return Err(Rejected);
+        }
+        Some(
+            tokio::time::timeout_at(deadline, async {
+                control.publish("azure-snp-sandbox", &json!({})).await?;
+                let request: super::snp::ManagementRequest = control.request().await?;
+                EarlySandbox::start(&role, request.management_tls_private_key_pem, &mut control)
+                    .await
+            })
+            .await
+            .map_err(|_| ProductionRejected::WorkflowDeadline)??,
+        )
+    } else {
+        None
+    };
     let mut phase = "capsule_frame";
     let opened = tokio::time::timeout_at(deadline, async {
         control.publish("azure-snp-capsule", &json!({})).await?;
-        let input: Capsule = control.request().await?;
+        let mut input: Capsule = control.request().await?;
         phase = "capsule_transport";
-        if role.config().management_relay.is_some() != input.management_tls_private_key_pem.is_some() {
+        if input.launch.key_release.is_some()
+            || (sandbox.is_none() && role.config().management_relay.is_some())
+                != input.management_tls_private_key_pem.is_some()
+        {
             return Err(Rejected);
         }
         phase = "capsule_authentication";
-        let now =
-            checked(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))?.as_secs();
-        let (_, config, policy) = input
+        let (intent, config, policy) = input
             .launch
-            .authenticate_with_stage(&role, now)
+            .authenticate_with_stage(&role, now()?)
             .map_err(|stage| {
                 phase = stage;
                 Rejected
@@ -58,7 +109,11 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
         phase = "grant_authentication";
         public_bytes(&input.signed_grant, CONTROL_BYTES)?;
         public_bytes(&input.signed_aggregate, CONTROL_BYTES)?;
-        let grant = checked(verify_launch_grant(&input.signed_grant, &config.grant, now))?;
+        let grant = checked(verify_launch_grant(
+            &input.signed_grant,
+            &config.grant,
+            now()?,
+        ))?;
         if grant.grant_digest() != checked(config.expected_grant.digest_sha384())? {
             return Err(Rejected);
         }
@@ -68,9 +123,93 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
             &grant,
             &config.aggregate,
         ))?;
-        phase = "measured_rootfs";
-        let rootfs = checked(policy.rootfs(&role, None))?;
-        let bytes = checked(rootfs.read(&role))?;
+        phase = "pod_network";
+        match (&input.launch.pod_enrollment, input.forwarder_config.take()) {
+            (None, None) => {}
+            (Some(wire), Some(raw)) => {
+                use execution_proof_handoff::azure_snp_startup::PodEnrollment;
+                use sha2::{Digest, Sha384};
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let pod = PodEnrollment::verify(
+                    wire,
+                    intent.statement(),
+                    &input.launch.hardware.vm,
+                    &input.launch.container_id,
+                )
+                .ok_or(Rejected)?;
+                if Sha384::digest(&*raw.0)[..] != raw48(&pod.forwarder_sha384)? {
+                    return Err(Rejected);
+                }
+                let settings = encrypted::Config::load_for(&role, KeyReleaseProfile::Azure)?;
+                if settings.collector_public_key.is_none() || policy.encrypted.is_none() {
+                    return Err(Rejected);
+                }
+                sandbox
+                    .as_mut()
+                    .ok_or(Rejected)?
+                    .bind_pod(
+                        &input.launch.container_id,
+                        &intent.statement().effective_launch_sha384,
+                        format!(
+                            "{}@sha256:{}",
+                            settings.registry_repository,
+                            intent.statement().selected_manifest_sha256
+                        ),
+                        &input.launch.effective_spec,
+                        pod.pod.alias.clone(),
+                    )
+                    .await
+                    .map_err(|_| Rejected)?;
+                #[derive(Deserialize)]
+                #[serde(rename_all = "kebab-case")]
+                struct Forwarder {
+                    pod_name: String,
+                    pod_namespace: String,
+                    pod_network: serde_json::Value,
+                }
+                let config: Forwarder = checked(serde_json::from_slice(&raw.0))?;
+                if config.pod_name != pod.pod.alias.name
+                    || config.pod_namespace != pod.pod.alias.namespace
+                {
+                    return Err(Rejected);
+                }
+                let mut broker =
+                    checked(tokio::net::UnixStream::connect("/run/onb17/pod-network.sock").await)?;
+                let setup = checked(serde_json::to_vec(&json!({
+                    "attempt": intent.statement().attempt_id, "network": config.pod_network
+                })))?;
+                checked(broker.write_all(&setup).await)?;
+                checked(broker.shutdown().await)?;
+                if checked(broker.read_u8().await)? != 1 {
+                    return Err(Rejected);
+                }
+            }
+            _ => return Err(Rejected),
+        }
+        let (backing, release, collector) = if policy.encrypted.is_some() {
+            phase = "encrypted_preparation";
+            let (backing, evidence, collector) = prepare(
+                &role,
+                &input.launch,
+                &intent,
+                &policy,
+                &mut control,
+                deadline,
+                &mut phase,
+            )
+            .await?;
+            input.launch.key_release = Some(evidence.proof.clone());
+            (Rootfs::Encrypted(backing), Some(evidence), collector)
+        } else {
+            phase = "measured_rootfs";
+            let rootfs = checked(policy.rootfs(&role, None))?;
+            (Rootfs::Bundled(checked(rootfs.read(&role))?), None, None)
+        };
+        let (_, config, rootfs, _) = checked(input.launch.authenticate(&role, now()?))?;
+        if let Rootfs::Encrypted(ref bytes) = backing {
+            phase = "encrypted_backing";
+            checked(verify_encrypted_backing(&rootfs, bytes))?;
+        }
         let gate = checked(GuestAdmissionGate::new(config))?;
         phase = "kata_startup";
         let startup = deadline
@@ -79,11 +218,13 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
         let (channel, child) = checked(launch_measured_kata(&role, startup, |exe| {
             input.launch.command(exe)
         }))?;
-        Ok((input, rootfs, bytes, gate, channel, child))
+        Ok((
+            input, rootfs, backing, release, collector, gate, channel, child,
+        ))
     })
     .await
     .unwrap_or(Err(ProductionRejected::WorkflowDeadline));
-    let (input, rootfs, bytes, gate, mut channel, mut child) = match opened {
+    let (input, rootfs, backing, release, collector, gate, mut channel, mut child) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             report_rejection(&mut control, phase).await;
@@ -115,9 +256,16 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
             aggregate: input.signed_aggregate,
             receipt: admission.signed_authorization,
         };
-        let channel = checked(
-            finalize_measured_custody(channel, &rootfs, &bytes, &context, bundle, deadline).await,
-        )?;
+        let channel = match backing {
+            Rootfs::Bundled(bytes) => checked(
+                finalize_measured_custody(channel, &rootfs, &bytes, &context, bundle, deadline)
+                    .await,
+            )?,
+            Rootfs::Encrypted(bytes) => checked(
+                finalize_encrypted_custody(channel, &rootfs, &bytes, &context, bundle, deadline)
+                    .await,
+            )?,
+        };
         phase = "kata_ready";
         let mut publication =
             checked(SnpPublication::open_channel(channel, deadline.into_std()).await)?;
@@ -127,9 +275,16 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
             .map(|key| gcp_startup::launch_management_relay(&role, &key.0))
             .transpose()
             .map_err(|_| Rejected)?;
+        if let Some(gateway) = sandbox.as_mut() {
+            gateway.attach().await.map_err(|_| Rejected)?;
+        }
         phase = "public_export";
         control.publish("ready", &json!({})).await?;
-        if matches!(control.request().await?, ReadyAction::Collect) {
+        let action = control.request().await?;
+        if matches!(action, ReadyAction::Stop) && collector.is_some() {
+            return Err(Rejected);
+        }
+        if matches!(action, ReadyAction::Collect) {
             let capture: Option<BootstrapCapture> = checked(publication.read_bootstrap().await)?;
             let Some(capture) = capture else {
                 control.publish("unproven", &json!({})).await?;
@@ -138,14 +293,50 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
                 }
                 return checked(publication.stop().await);
             };
-            control.publish("azure-snp-bootstrap", &capture).await?;
+            if let Some(ref evidence) = release {
+                control
+                    .publish(
+                        "azure-snp-encrypted-bootstrap",
+                        &json!({"capture": &capture, "proof": &evidence.proof}),
+                    )
+                    .await?;
+            } else {
+                control.publish("azure-snp-bootstrap", &capture).await?;
+            }
             let receipt: ReceiptInput = control.request().await?;
             public_bytes(&receipt.signed_receipt, CONTROL_BYTES)?;
             let receipt: Signed<BootstrapReceipt> =
                 checked(serde_json::from_slice(&receipt.signed_receipt))?;
             checked(publication.send_receipt(&receipt).await)?;
             match checked(publication.read_execution::<HardwarePack>().await)? {
-                Some(pack) => control.publish("azure-snp-export", &pack).await?,
+                Some(mut pack) => {
+                    if pack.key_release.is_some() {
+                        return Err(Rejected);
+                    }
+                    pack.key_release = release;
+                    if let Some(key) = &collector {
+                        let bytes = checked(serde_json::to_vec(&pack))?;
+                        let expected = archive_ack::Expected::for_snp(
+                            &input.launch.signed_intent.statement.attempt_id,
+                            key,
+                            &pack.execution.record,
+                            &bytes,
+                        )?;
+                        control
+                            .publish(
+                                "azure-snp-export",
+                                &json!({"export_json_base64": STANDARD.encode(bytes)}),
+                            )
+                            .await?;
+                        phase = "archive_ack";
+                        await_archive_stop(&mut control, &expected).await?;
+                        if let Some(gateway) = sandbox.take() {
+                            gateway.finish_after_archive_ack().await?;
+                        }
+                        return checked(publication.stop().await);
+                    }
+                    control.publish("azure-snp-export", &pack).await?;
+                }
                 None => control.publish("unproven", &json!({})).await?,
             }
             if !control.request::<StopRequest>().await?.stop {
@@ -183,6 +374,94 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
         }
     }
     result
+}
+
+fn now() -> Result<u64> {
+    Ok(checked(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))?.as_secs())
+}
+
+async fn prepare(
+    role: &EmbeddedRole,
+    launch: &Launch,
+    intent: &VerifiedTenantIntent,
+    policy: &RolePolicy,
+    control: &mut ControlIo,
+    deadline: Instant,
+    phase: &mut &'static str,
+) -> Result<(VerifiedErofsBacking, Evidence, Option<[u8; 32]>)> {
+    let profile = KeyReleaseProfile::Azure;
+    *phase = "encrypted_preparation_config";
+    let config = encrypted::Config::load_for(role, profile)?;
+    *phase = "encrypted_preparation_policy";
+    let preparation = encrypted::Preparation::load(role, &config)?;
+    let release = &policy.encrypted.as_ref().ok_or(Rejected)?.release;
+    let challenge = &launch.challenge.statement;
+    let quote_policy = release.clone();
+    let quote_challenge = challenge.clone();
+    *phase = "encrypted_preparation_quote";
+    let (recipient, capture) = checked(
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let recipient = checked(ReleaseRecipient::generate())?;
+            let mut capture = PreparationCapture {
+                boot_id: checked(measured_azure_boot_id())?,
+                keywrap_sha384: recipient.sha384().into(),
+                evidence_json: String::new(),
+            };
+            let data = checked(capture.report_data(&quote_challenge, &quote_policy))?;
+            let evidence = checked(attester::az_snp_vtpm::execution_evidence_with_maa(&data))?;
+            capture.evidence_json = checked(serde_json::to_string(&evidence))?;
+            Ok((recipient, capture))
+        })
+        .await,
+    )??;
+    *phase = "preparation_publish";
+    control.publish("azure-snp-key-release", &capture).await?;
+    *phase = "preparation_authorization_read";
+    let encrypted::Authorization { authorization } = control.request().await?;
+    *phase = "preparation_authorization_verify";
+    checked(verify_authorization(
+        &authorization,
+        &role.config().roots.authority_public_key,
+        release,
+        intent,
+        challenge,
+        now()?,
+    ))?;
+    *phase = "preparation_authorization_binding";
+    let permit = &authorization.statement;
+    if permit.boot_id != capture.boot_id
+        || permit.preparation_context_sha384
+            != checked(capture.context(challenge, release, &permit.report_id))?
+    {
+        return Err(Rejected);
+    }
+    *phase = "preparation_recipient_match";
+    let request = checked(recipient.request(authorization))?;
+    *phase = "kbs_key_release";
+    let response = preparation
+        .request(
+            GcpLaunchRoute::AzureSnpKeyRelease,
+            &request,
+            challenge,
+            deadline,
+        )
+        .await?;
+    let (options, authorization, delivery) =
+        checked(recipient.open(profile, request, response, now()?))?;
+    *phase = "encrypted_manifest_and_rootfs";
+    let backing = preparation.pull(policy, &config, options, deadline).await?;
+    let proof = Proof {
+        authorization,
+        delivery,
+    };
+    Ok((
+        backing,
+        Evidence {
+            preparation: capture,
+            proof,
+        },
+        config.collector_public_key,
+    ))
 }
 
 async fn report_rejection(control: &mut ControlIo, phase: &'static str) {

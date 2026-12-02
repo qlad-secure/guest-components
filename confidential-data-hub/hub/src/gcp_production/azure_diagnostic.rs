@@ -37,9 +37,10 @@ pub(super) fn maa_client_exit(
 ) {
     let http = http_status.map_or_else(String::new, |code| format!(" http={code}"));
     let reason = service_error.map_or_else(String::new, |code| format!(" service_error={code}"));
-    emit_record(&format!(
-        "<5>ONB17_AZURE_MAA_CLIENT_EXIT {code} checkpoint={checkpoint}{http}{reason}\n"
-    ));
+    let record =
+        format!("ONB17_AZURE_MAA_CLIENT_EXIT {code} checkpoint={checkpoint}{http}{reason}");
+    let _ = writeln!(std::io::stderr().lock(), "{record}");
+    emit_record(&format!("<5>{record}\n"));
 }
 
 fn emit_record(record: &str) {
