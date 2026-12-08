@@ -58,6 +58,10 @@ ifeq ($(ENABLE_KBS), true)
     features += kbs
 endif
 
+ifneq ($(filter-out none,$(RESOURCE_PROVIDER)),)
+    features += $(RESOURCE_PROVIDER)
+endif
+
 ifneq ($(filter-out none,$(KMS_PROVIDER)),)
     features += $(KMS_PROVIDER)
 endif
@@ -129,5 +133,5 @@ clean:
 
 help:
 	@echo "==========================Help========================================="
-	@echo "build: make [DEBUG=1] [LIBC=(musl)] [ARCH=(x86_64/s390x/ppc64le)] [ENABLE_KBS=(true/false)] [KMS_PROVIDER=none/aliyun/aws] [RPC=(ttrpc/grpc)]"
+	@echo "build: make [DEBUG=1] [LIBC=(musl)] [ARCH=(x86_64/s390x/ppc64le)] [ENABLE_KBS=(true/false)] [RESOURCE_PROVIDER=none/kbs/mlkem/kms_unwrap] [KMS_PROVIDER=none/aliyun/aws/azure/gcp] [RPC=(ttrpc/grpc)]"
 	@echo "install: make install [DESTDIR=/path/to/target] [LIBC=(musl)]"

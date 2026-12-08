@@ -22,8 +22,8 @@ protos = { path = "../../protos", default-features = false, optional = true }
 reqwest = { workspace = true, default-features = false, features = [
     "cookies",
     "json",
-    "native-tls",
 ] }
+rustls.workspace = true
 resource_uri.path = "../deps/resource_uri"
 serde.workspace = true
 serde_json.workspace = true
@@ -41,6 +41,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+test-utils = { path = "../../image-rs/libs/test-utils" }
 rstest.workspace = true
 serial_test.workspace = true
 tempfile.workspace = true
@@ -55,7 +56,7 @@ name = "trustee-attester"
 required-features = ["bin"]
 
 [features]
-default = ["background_check", "passport", "all-attesters"]
+default = ["background_check", "passport", "all-attesters", "mlkem"]
 
 passport = []
 
@@ -80,6 +81,10 @@ se-attester = ["attester/se-attester"]
 tpm-attester = ["attester/tpm-attester"]
 nvidia-attester = ["attester/nvidia-attester"]
 nvidia-dpu-attester = ["attester/nvidia-dpu-attester"]
+mlkem = []
+
+# Kept for downstream manifests. All builds now use aws-lc with rustls.
+aws-lc-rs = []
 
 # Experimental Post-Quantum KEM support (ML-KEM-768+A192KW per
 # [draft-ietf-jose-pqc-kem-05](https://datatracker.ietf.org/doc/html/draft-ietf-jose-pqc-kem-05)). 

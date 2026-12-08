@@ -26,7 +26,7 @@ pub enum DecryptLayerError {
     },
 
     #[error(
-        "Failed to decrypt the image layer, please ensure that the decryption key is placed and correct"
+        "Failed to decrypt the image layer, please ensure that the decryption key is placed and correct: {source}"
     )]
     DecryptLayerOptsDataFailed {
         #[source]

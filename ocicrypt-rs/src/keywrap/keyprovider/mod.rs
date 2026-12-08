@@ -285,12 +285,11 @@ impl KeyProviderKeyWrapper {
         }
         #[cfg(feature = "keywrap-keyprovider-ttrpc")]
         {
-            use anyhow::Context;
-
             let ttrpc = ttrpc.to_string();
             let protocol_output =
-                KeyProviderKeyWrapProtocolOutput::from_ttrpc(_input, &ttrpc, OpKey::Wrap)
-                    .context("keyprovider: ttrpc provider failed to execute Wrap")?;
+                KeyProviderKeyWrapProtocolOutput::from_ttrpc(_input, &ttrpc, OpKey::Wrap).map_err(
+                    |e| anyhow!("keyprovider: ttrpc provider failed to execute Wrap: {e:?}"),
+                )?;
             if let Some(result) = protocol_output.key_wrap_results {
                 Ok(result.annotation)
             } else {
@@ -366,11 +365,10 @@ impl KeyProviderKeyWrapper {
         ));
         #[cfg(feature = "keywrap-keyprovider-ttrpc")]
         {
-            use anyhow::Context;
             let ttrpc = ttrpc.to_string();
 
             KeyProviderKeyWrapProtocolOutput::from_ttrpc(_input, &ttrpc, OpKey::Unwrap)
-                .context("keyprovider: failed to unwrap key by ttrpc")
+                .map_err(|e| anyhow!("keyprovider: failed to unwrap key by ttrpc: {e:?}"))
         }
     }
 }

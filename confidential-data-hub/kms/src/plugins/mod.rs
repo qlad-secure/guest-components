@@ -17,6 +17,12 @@ pub mod aliyun;
 #[cfg(feature = "aws")]
 pub mod aws;
 
+#[cfg(feature = "azure")]
+pub mod azure;
+
+#[cfg(feature = "gcp")]
+pub mod gcp;
+
 pub mod kbs;
 
 #[derive(AsRefStr, EnumString)]
@@ -28,6 +34,14 @@ pub enum DecryptorProvider {
     #[cfg(feature = "aws")]
     #[strum(ascii_case_insensitive)]
     Aws,
+
+    #[cfg(feature = "azure")]
+    #[strum(ascii_case_insensitive)]
+    Azure,
+
+    #[cfg(feature = "gcp")]
+    #[strum(ascii_case_insensitive)]
+    Gcp,
 }
 
 /// Create a new [`Decrypter`] by given provider name and [`ProviderSettings`]
@@ -46,6 +60,16 @@ pub async fn new_decryptor(
         #[cfg(feature = "aws")]
         DecryptorProvider::Aws => Ok(Box::new(
             aws::AwsKmsClient::from_provider_settings(&_provider_settings).await?,
+        ) as Box<dyn Decrypter>),
+
+        #[cfg(feature = "azure")]
+        DecryptorProvider::Azure => Ok(Box::new(
+            azure::AzureKeyVaultClient::from_provider_settings(&_provider_settings).await?,
+        ) as Box<dyn Decrypter>),
+
+        #[cfg(feature = "gcp")]
+        DecryptorProvider::Gcp => Ok(Box::new(
+            gcp::GcpKmsClient::from_provider_settings(&_provider_settings).await?,
         ) as Box<dyn Decrypter>),
     }
 }

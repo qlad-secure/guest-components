@@ -6,7 +6,9 @@
 //! This module helps to get confidential resources that will be used
 //! by Confidential Data Hub from KBS, i.e. credentials used by KMSes.
 
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 use const_format::concatcp;
 use kms::{plugins::kbs::KbcClient, Annotations, Getter};
@@ -57,19 +59,47 @@ impl Hub {
                 target_path.as_os_str().to_string_lossy()
             );
 
+            // A sealed blob (vault or envelope layout) is unsealed inside the
+            // TEE before being written out, so credentials can be stored in
+            // the KBS repository as sealed secrets.
+            let content = if content.starts_with(b"sealed.") {
+                crate::secret::unseal_secret(&content).await.map_err(|e| {
+                    Error::InitializationFailed(format!("unseal secret failed: {e:?}"))
+                })?
+            } else {
+                content
+            };
+
             if let Some(parent) = target_path.parent() {
                 fs::create_dir_all(parent).await.map_err(|e| {
                     Error::InitializationFailed(format!("create dir {parent:?} failed: {e:?}"))
                 })?;
             }
 
-            fs::write(target_path, content).await.map_err(|e| {
-                Error::InitializationFailed(format!("write kbs initialization file failed: {e:?}"))
-            })?;
+            tokio::task::spawn_blocking(move || write_credential(&target_path, &content))
+                .await
+                .map_err(|e| {
+                    Error::InitializationFailed(format!("credential write task failed: {e:?}"))
+                })?
+                .map_err(|e| {
+                    Error::InitializationFailed(format!(
+                        "write kbs initialization file failed: {e:?}"
+                    ))
+                })?;
         }
 
         Ok(())
     }
+}
+
+fn write_credential(path: &Path, content: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(content)?;
+    file.persist(path)?;
+    Ok(())
 }
 
 /// This function helps to check if a path is valid, including:
@@ -87,7 +117,41 @@ fn is_path_valid(path: &str) -> bool {
 mod tests {
     use rstest::rstest;
 
-    use super::{is_path_valid, KBS_RESOURCE_STORAGE_DIR};
+    use super::{is_path_valid, write_credential, KBS_RESOURCE_STORAGE_DIR};
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[rstest]
+    #[case("missing")]
+    #[case("file")]
+    #[case("symlink")]
+    fn credential_permissions(#[case] existing: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        let target = dir.path().join("target");
+        match existing {
+            "file" => {
+                fs::write(&path, b"old").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            "symlink" => {
+                fs::write(&target, b"untouched").unwrap();
+                symlink(&target, &path).unwrap();
+            }
+            "missing" => {}
+            _ => unreachable!(),
+        }
+
+        write_credential(&path, b"private").unwrap();
+
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&path).unwrap(), b"private");
+        if existing == "symlink" {
+            assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        }
+    }
 
     #[rstest]
     #[case("/etc/config.toml".into(), false)]

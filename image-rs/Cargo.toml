@@ -26,7 +26,7 @@ futures-util = "0.3"
 hex.workspace = true
 nix = { workspace = true, features = ["mount", "fs"] }
 oci-client = { version = "0.18.0", default-features = false, features = [
-    "native-tls",
+    "rustls-tls",
 ] }
 oci-spec = "0.10.0"
 ocicrypt-rs = { path = "../ocicrypt-rs", default-features = false, features = [
@@ -34,6 +34,8 @@ ocicrypt-rs = { path = "../ocicrypt-rs", default-features = false, features = [
 ], optional = true }
 pathrs = "0.2.4"
 protos = { path = "../protos", optional = true, default-features = false }
+# Enable hybrid key exchange in the rustls instance used by oci-client.
+rustls.workspace = true
 reqwest = { workspace = true, features = ["json"], optional = true }
 pgp = { version = "0.21", optional = true }
 serde = { workspace = true, features = ["serde_derive", "rc"] }
@@ -102,7 +104,7 @@ signature-cosign = [
     "signature",
     "sigstore/registry",
     "sigstore/cosign",
-    "sigstore/native-tls",
+    "sigstore/rustls-tls",
 ]
 
 signature-simple-xrss = ["signature-simple", "reqwest/query"]

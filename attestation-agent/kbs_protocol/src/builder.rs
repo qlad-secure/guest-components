@@ -104,6 +104,7 @@ impl<T> KbsClientBuilder<T> {
 
     pub fn build(self) -> Result<KbsClient<T>> {
         let mut http_client_builder = reqwest::Client::builder()
+            .tls_backend_rustls()
             .cookie_store(true)
             .user_agent(format!(
                 "attestation-agent-kbs-client/{}",
@@ -149,6 +150,31 @@ mod tests {
     use rstest::rstest;
 
     use crate::{builder::KbsClientBuilder, evidence_provider::MockedEvidenceProvider};
+
+    #[rstest]
+    #[case(true, true, Some(rustls::NamedGroup::X25519MLKEM768))]
+    #[case(false, true, Some(rustls::NamedGroup::X25519))]
+    #[case(true, false, None)]
+    #[tokio::test]
+    async fn kbs_tls(
+        #[case] hybrid: bool,
+        #[case] trust_certificate: bool,
+        #[case] expected: Option<rustls::NamedGroup>,
+    ) {
+        let (address, cert, server) = test_utils::tls::serve(hybrid).await;
+        let url = format!("https://{address}");
+        let mut builder = KbsClientBuilder::with_evidence_provider(
+            Box::<MockedEvidenceProvider>::default(),
+            &url,
+        );
+        if trust_certificate {
+            builder = builder.add_kbs_cert(&cert);
+        }
+        let client = builder.build().unwrap();
+        let result = client.http_client.get(&url).send().await;
+        assert_eq!(result.is_ok(), expected.is_some(), "{result:?}");
+        assert_eq!(server.await.unwrap(), expected);
+    }
 
     #[rstest]
     #[tokio::test]

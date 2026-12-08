@@ -36,6 +36,8 @@ aws-sdk-secretsmanager = { version = "1.109", default-features = false, features
     "rt-tokio",
 ] }
 base64 = "0.23.1"
+azure_identity = "1.1.0-beta.1"
+azure_security_keyvault_keys = "1.1.0-beta.1"
 base64-serde = "0.8"
 bincode = "2.0.1"
 cfg-if = "1.0.4"
@@ -44,20 +46,24 @@ clap = "~4.6.1"
 config = "0.15.23"
 const_format = "0.2.36"
 ctr = "0.10.0"
+google-cloud-auth = { version = "=1.16.0", default-features = false }
+google-cloud-kms-v1 = "=1.14.0"
 hex = "0.4.3"
 hmac = "0.13.0"
 josekit = "0.10.3"
 kbs-types = { git = "https://github.com/confidential-containers/kbs-types.git", rev = "1de87bd35bdd8b58a798b4d80fdc20d9830ac52d" }
 nix = "0.31"
 openssl = "0.10"
+percent-encoding = "2.3"
 prost = "0.14"
 protobuf = "3.7.2"
 rand = "0.10.1"
 reqwest = { version = "0.13", default-features = false, features = [
-    "native-tls",
+    "rustls",
 ] }
 resource_uri = { path = "attestation-agent/deps/resource_uri" }
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 rstest = "0.28"
 serde = { version = "1.0", features = ["derive"] }
 serde_with = { version = "3.21.0", features = ["base64", "hex"] }

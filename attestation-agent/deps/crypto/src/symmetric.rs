@@ -7,10 +7,14 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use std::str;
 use strum::{AsRefStr, EnumString};
 use zeroize::Zeroizing;
 
 use crate::native::*;
+
+#[cfg(feature = "mlkem")]
+use crate::mlkem::{Variant, mlkem_decrypt, mlkem_encrypt};
 
 pub const AES_GCM_256_KEY_BITS: u32 = 256;
 
@@ -29,6 +33,23 @@ pub enum WrapType {
     #[strum(serialize = "A256CTR")]
     #[serde(rename = "A256CTR")]
     Aes256Ctr,
+
+    /// symmetric key is encapsulated with MLKEM768 algorithm
+    #[strum(serialize = "MLKEM768-A256GCM")]
+    #[serde(rename = "MLKEM768-A256GCM")]
+    #[cfg(feature = "mlkem")]
+    Mlkem768Aes256Gcm,
+    /// symmetric key is encapsulated with MLKEM1024 algorithm
+    #[strum(serialize = "MLKEM1024-A256GCM")]
+    #[serde(rename = "MLKEM1024-A256GCM")]
+    #[cfg(feature = "mlkem")]
+    Mlkem1024Aes256Gcm,
+
+    /// layer key options are encrypted directly with a cloud KMS asymmetric key
+    #[strum(serialize = "KMS-DIRECT")]
+    #[serde(rename = "KMS-DIRECT")]
+    #[cfg(feature = "kms_unwrap")]
+    KmsDirect,
 }
 
 /// Decrypt the given `ciphertext`.
@@ -44,6 +65,14 @@ pub fn decrypt(
     match wrap_type {
         WrapType::Aes256Gcm => aes256gcm::decrypt(&key, &ciphertext, &iv),
         WrapType::Aes256Ctr => aes256ctr::decrypt(&key, &ciphertext, &iv),
+        #[cfg(feature = "mlkem")]
+        WrapType::Mlkem768Aes256Gcm => mlkem_decrypt(&key, &ciphertext, &iv, Variant::Mlkem768),
+        #[cfg(feature = "mlkem")]
+        WrapType::Mlkem1024Aes256Gcm => mlkem_decrypt(&key, &ciphertext, &iv, Variant::Mlkem1024),
+        #[cfg(feature = "kms_unwrap")]
+        WrapType::KmsDirect => {
+            bail!("KMS wrap type must be unwrapped by KBS before calling decrypt()")
+        }
     }
 }
 
@@ -77,6 +106,14 @@ pub fn encrypt(
     match wrap_type {
         WrapType::Aes256Gcm => aes256gcm::encrypt(&key, &plaintext, &iv),
         WrapType::Aes256Ctr => aes256ctr::encrypt(&key, &plaintext, &iv),
+        #[cfg(feature = "mlkem")]
+        WrapType::Mlkem768Aes256Gcm => mlkem_encrypt(&key, &plaintext, &iv, Variant::Mlkem768),
+        #[cfg(feature = "mlkem")]
+        WrapType::Mlkem1024Aes256Gcm => mlkem_encrypt(&key, &plaintext, &iv, Variant::Mlkem1024),
+        #[cfg(feature = "kms_unwrap")]
+        WrapType::KmsDirect => {
+            bail!("KMS wrap type is not supported for local encryption")
+        }
     }
 }
 
