@@ -4,7 +4,7 @@
 //! the management TLS key, never pass through this codec. Inner signed bytes
 //! and evidence semantics remain unchanged.
 
-use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 use std::{
     io::{self, Write},
     time::Duration,

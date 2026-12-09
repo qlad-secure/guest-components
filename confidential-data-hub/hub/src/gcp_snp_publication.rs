@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Preparation-side owner of the finalized SNP custody channel.
 use crate::launch_preparation::runtime::CustodyRuntimeAttempt;
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use execution_proof_contract::{
-    Signed,
     gcp_snp::session::{BootstrapCapture, BootstrapReceipt, HardwarePack},
+    Signed,
 };
 use execution_proof_handoff::{
     fd_transport::{FdExpectation, SendOutcome},
     gcp_snp_startup::{Launch, RolePolicy},
     gcp_startup::{EmbeddedRole, Publication, PublicationKind},
-    startup::{LaunchedRole, PinnedRoleExecutable, StartupBoundChannel, launch_kata_role},
+    startup::{launch_kata_role, LaunchedRole, PinnedRoleExecutable, StartupBoundChannel},
 };
 use std::{
     fs::File,

@@ -42,19 +42,22 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
         control.publish("azure-snp-capsule", &json!({})).await?;
         let input: Capsule = control.request().await?;
         phase = "capsule_transport";
-        if role.config().management_relay.is_some() != input.management_tls_private_key_pem.is_some() {
+        if role.config().management_relay.is_some()
+            != input.management_tls_private_key_pem.is_some()
+        {
             return Err(Rejected);
         }
         phase = "capsule_authentication";
         let now =
             checked(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))?.as_secs();
-        let (_, config, policy) = input
-            .launch
-            .authenticate_with_stage(&role, now)
-            .map_err(|stage| {
-                phase = stage;
-                Rejected
-            })?;
+        let (_, config, policy) =
+            input
+                .launch
+                .authenticate_with_stage(&role, now)
+                .map_err(|stage| {
+                    phase = stage;
+                    Rejected
+                })?;
         phase = "grant_authentication";
         public_bytes(&input.signed_grant, CONTROL_BYTES)?;
         public_bytes(&input.signed_aggregate, CONTROL_BYTES)?;

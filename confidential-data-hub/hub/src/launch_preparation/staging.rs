@@ -172,13 +172,10 @@ impl PreparationAttempt {
             .take()
             .ok_or(PreparationError::InvalidConfiguration)?;
         let layers = std::mem::take(&mut checked._layers);
-        let rootfs = RootfsStaging::from_checked_layers(
-            configuration.parent,
-            layers,
-            configuration.limits,
-        )
-        .map_err(|error| {
-            if error.cleanup_failed
+        let rootfs =
+            RootfsStaging::from_checked_layers(configuration.parent, layers, configuration.limits)
+                .map_err(|error| {
+                    if error.cleanup_failed
                 || error.cause
                     == image_rs::preparation::rootfs_staging::RootfsStagingError::WriteFailed
             {
@@ -186,7 +183,7 @@ impl PreparationAttempt {
             } else {
                 PreparationError::StagingRejected
             }
-        })?;
+                })?;
         self.state = State::RootfsStaged(StagedBinding {
             checked,
             rootfs,

@@ -1,0 +1,58 @@
+name: Guest preparation
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guest-preparation:
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/guest-preparation-target
+      OPENSSL_STATIC: "1"
+    defaults:
+      run:
+        working-directory: guest-components
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: guest-components
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SupperZum/execution-proof
+          ref: 92cf19b3202a35b884ecc891d5c06dfce797eb69
+          path: execution-proof-prototype
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SupperZum/trustee
+          ref: e21e4b823c7a32a2cf7458e609579115026dbdac
+          path: trustee-launch-dev
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev libseccomp-dev libssl-dev libtss2-dev protobuf-compiler
+
+      - name: Test credential delivery and image preparation
+        run: cargo test --locked --manifest-path tests/launch-credential-checks/Cargo.toml --features launch-preparation-content-gcp
+
+      - name: Build GCP TDX preparation
+        run: cargo build --locked -p confidential-data-hub --no-default-features --features gcp-production --bin gcp-proof-preparation
+
+      - name: Build GCP SEV-SNP preparation
+        run: cargo build --locked -p confidential-data-hub --no-default-features --features gcp-production-snp --bin gcp-proof-preparation
+
+      - name: Build Azure SEV-SNP preparation
+        run: cargo build --locked -p confidential-data-hub --no-default-features --features azure-snp-production --bin gcp-proof-preparation

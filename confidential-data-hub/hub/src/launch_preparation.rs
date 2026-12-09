@@ -17,6 +17,9 @@ use std::{collections::BTreeMap, fmt};
 #[cfg(feature = "launch-preparation-content")]
 #[path = "launch_preparation/content.rs"]
 mod content;
+#[cfg(feature = "launch-preparation-custody")]
+#[path = "launch_preparation/provenance.rs"]
+mod provenance;
 #[cfg(feature = "launch-preparation-runtime")]
 #[path = "launch_preparation/runtime.rs"]
 pub mod runtime;
@@ -26,9 +29,6 @@ pub(crate) mod snp_oci;
 #[cfg(feature = "launch-preparation-content")]
 #[path = "launch_preparation/staging.rs"]
 mod staging;
-#[cfg(feature = "launch-preparation-custody")]
-#[path = "launch_preparation/provenance.rs"]
-mod provenance;
 #[cfg(all(test, feature = "launch-preparation-content"))]
 pub(crate) use content::fixture;
 #[cfg(feature = "launch-preparation-content")]

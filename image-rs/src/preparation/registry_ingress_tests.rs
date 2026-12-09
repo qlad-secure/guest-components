@@ -674,12 +674,19 @@ async fn chunked_manifest_enforces_streamed_cap_and_content_digest() {
     for (maximum, expected, outcome) in [
         (3, digest(b"abc"), Ok(b"abc".to_vec())),
         (2, digest(b"abc"), Err(RegistryIngressError::TooLarge)),
-        (3, digest(b"abd"), Err(RegistryIngressError::ContentMismatch)),
+        (
+            3,
+            digest(b"abd"),
+            Err(RegistryIngressError::ContentMismatch),
+        ),
     ] {
         let server = Server::new(vec![Reply::raw(
             format!("HTTP/1.1 200 OK\r\nContent-Type: {OCI_MANIFEST}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"),
             b"1\r\na\r\n2\r\nbc\r\n0\r\n\r\n",
         )]);
-        assert_eq!(server.client().fetch_manifest(&expected, maximum).await, outcome);
+        assert_eq!(
+            server.client().fetch_manifest(&expected, maximum).await,
+            outcome
+        );
     }
 }

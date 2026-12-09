@@ -164,14 +164,14 @@ impl RuntimeAttempt {
         deadline: Instant,
         mut post: impl AsyncFnMut(&[u8]) -> Result<(u16, Vec<u8>), execution_proof_client::ClientError>,
     ) -> Result<Vec<u8>, GcpCredentialError> {
-        use GcpCredentialError::{Admission, Deadline, Http, Request};
         use execution_proof_client::{
-            ClientError,
             gcp::{
-                CREDENTIAL_PURPOSE, GcpCredentialPendingV2, GcpCredentialResponseV2,
-                check_wire_domain,
+                check_wire_domain, GcpCredentialPendingV2, GcpCredentialResponseV2,
+                CREDENTIAL_PURPOSE,
             },
+            ClientError,
         };
+        use GcpCredentialError::{Admission, Deadline, Http, Request};
 
         let RuntimeState::Pending(pending) = &self.state else {
             return Err(Request);

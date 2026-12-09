@@ -130,7 +130,11 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
         if grant.grant_digest() != checked(cfg.expected_grant.digest_sha384())? {
             return Err(Rejected);
         }
-        checked(verify_policy_aggregate(&input.signed_aggregate, &grant, &cfg.aggregate))?;
+        checked(verify_policy_aggregate(
+            &input.signed_aggregate,
+            &grant,
+            &cfg.aggregate,
+        ))?;
     } else if !input.signed_grant.is_empty() || !input.signed_aggregate.is_empty() {
         return Err(Rejected);
     }
@@ -181,7 +185,12 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
         (rootfs, Rootfs::Bundled(bytes))
     };
     let (_, config) = checked(input.launch.authenticate(&embedded, &policy, self::now()?))?;
-    let delivery = input.launch.session.key_release.as_ref().map(|key| &key.delivery);
+    let delivery = input
+        .launch
+        .session
+        .key_release
+        .as_ref()
+        .map(|key| &key.delivery);
     let gate = match config {
         Admission::Legacy(config) => checked(GuestAdmissionGate::new(config))?,
         Admission::Pod(config) => {
