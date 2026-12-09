@@ -54,7 +54,7 @@ jobs:
         run: cargo test --locked --manifest-path tests/launch-credential-checks/Cargo.toml --features launch-preparation-content-gcp
 
       - name: Test launch credential decryption with OpenSSL
-        run: cargo test --locked -p kbs_protocol --no-default-features --features launch-recorder,openssl --lib launch_recorder::
+        run: cargo test --locked -p kbs_protocol --no-default-features --features launch-recorder,openssl --lib "launch_recorder::"
 
       - name: Build GCP TDX preparation
         run: cargo build --locked -p confidential-data-hub --no-default-features --features gcp-production --bin gcp-proof-preparation
