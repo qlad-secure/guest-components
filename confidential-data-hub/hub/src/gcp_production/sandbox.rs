@@ -12,8 +12,9 @@ use execution_proof_handoff::{
     sandbox_gateway::{self, ChildEvent, ParentCommand},
     startup::{LaunchedRole, StartupBoundChannel, StartupError},
 };
+use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha384};
-use std::{os::fd::AsFd, time::Duration};
+use std::{future::Future, os::fd::AsFd, time::Duration};
 use tokio::time::{sleep, Instant};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -140,15 +141,21 @@ impl EarlySandbox {
         while_relay_running(|| matches!(self.relay.is_running(), Ok(true)), work).await
     }
 
-    /// No message is expected while the owner waits for the signed plan or
-    /// protected readiness. An unexpected packet or closed peer ends the wait.
+    fn check_running(&mut self) -> std::result::Result<(), ReadyDiagnostic> {
+        if !matches!(self.relay.is_running(), Ok(true)) {
+            return Err(ReadyDiagnostic::rejected(ReadyStage::ManagementRelay));
+        }
+        if !matches!(self.channel.try_receive(FdExpectation::None), Ok(None)) {
+            return Err(ReadyDiagnostic::rejected(ReadyStage::SandboxLifetime));
+        }
+        Ok(())
+    }
+
+    /// Between gateway commands, an unexpected packet or closed peer ends the wait.
     pub(super) async fn ended_or_unexpected_event(&mut self) -> ReadyDiagnostic {
         loop {
-            if !matches!(self.relay.is_running(), Ok(true)) {
-                return ReadyDiagnostic::rejected(ReadyStage::ManagementRelay);
-            }
-            if !matches!(self.channel.try_receive(FdExpectation::None), Ok(None)) {
-                return ReadyDiagnostic::rejected(ReadyStage::SandboxLifetime);
+            if let Err(reason) = self.check_running() {
+                return reason;
             }
             sleep(Duration::from_millis(1)).await;
         }
@@ -181,6 +188,67 @@ impl EarlySandbox {
                 result => break result.map_err(ProductionRejected::Startup),
             }
         }
+    }
+}
+
+/// Watches an idle sandbox control channel while the SNP protocol uses other
+/// transports. Bind and Attach use their own command-specific receive path.
+pub(super) struct SandboxControl<'a> {
+    control: &'a mut ControlIo,
+    sandbox: Option<&'a mut EarlySandbox>,
+}
+
+impl<'a> SandboxControl<'a> {
+    pub(super) fn new(control: &'a mut ControlIo, sandbox: Option<&'a mut EarlySandbox>) -> Self {
+        Self { control, sandbox }
+    }
+
+    pub(super) async fn check_running(&mut self) -> Result<()> {
+        if let Some(sandbox) = self.sandbox.as_deref_mut() {
+            diagnostic_outcome(self.control, sandbox.check_running()).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "gcp-production-snp")]
+    pub(super) async fn wait<T>(&mut self, work: impl Future<Output = T>) -> Result<T> {
+        let outcome = watch_sandbox(self.sandbox.as_deref_mut(), work).await;
+        diagnostic_outcome(self.control, outcome).await
+    }
+
+    pub(super) async fn request<T: DeserializeOwned>(&mut self) -> Result<T> {
+        let outcome = watch_sandbox(self.sandbox.as_deref_mut(), self.control.request()).await;
+        diagnostic_outcome(self.control, outcome).await?
+    }
+
+    pub(super) async fn publish<T: Serialize>(
+        &mut self,
+        phase: &str,
+        publication: &T,
+    ) -> Result<()> {
+        self.check_running().await?;
+        // Cancellation can leave a partial frame on the output stream.
+        // End the attempt without appending a diagnostic in that case.
+        watch_sandbox(
+            self.sandbox.as_deref_mut(),
+            self.control.publish(phase, publication),
+        )
+        .await
+        .map_err(|_| Rejected)?
+    }
+}
+
+async fn watch_sandbox<T>(
+    sandbox: Option<&mut EarlySandbox>,
+    work: impl Future<Output = T>,
+) -> std::result::Result<T, ReadyDiagnostic> {
+    let Some(sandbox) = sandbox else {
+        return Ok(work.await);
+    };
+    tokio::select! {
+        biased;
+        reason = sandbox.ended_or_unexpected_event() => Err(reason),
+        result = work => Ok(result),
     }
 }
 

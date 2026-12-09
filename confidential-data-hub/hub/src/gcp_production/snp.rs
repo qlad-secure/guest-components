@@ -4,9 +4,10 @@
 mod encrypted;
 
 use super::{
-    after_child_cleanup, archive_ack, await_archive_stop, before_watchdog, checked, gcp_startup,
-    public_bytes, with_cleanup, ControlIo, EarlySandbox, EmbeddedRole, Instant, ManagementKey,
-    ProductionRejected, Rejected, Result, StopRequest, CONTROL_BYTES, KATA_EXIT, ROLE_REAP_RESERVE,
+    after_child_cleanup, archive_ack, await_archive_stop_guarded, before_watchdog, checked,
+    diagnostic_outcome, gcp_startup, public_bytes, with_cleanup, ControlIo, EarlySandbox,
+    EmbeddedRole, Instant, ManagementKey, ProductionRejected, Rejected, Result, SandboxControl,
+    StopRequest, CONTROL_BYTES, KATA_EXIT, ROLE_REAP_RESERVE,
 };
 use crate::{
     gcp_snp_publication::{launch_snp_kata, SnpPublication},
@@ -148,15 +149,15 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
                 "{}@sha256:{}",
                 encrypted_config.registry_repository, tenant.selected_manifest_sha256
             );
-            sandbox
+            let bound = sandbox
                 .bind(
                     &input.launch.container_id,
                     &tenant.effective_launch_sha384,
                     image_ref,
                     &input.launch.effective_spec,
                 )
-                .await
-                .map_err(|_| Rejected)?;
+                .await;
+            diagnostic_outcome(&mut control, bound).await?;
         }
         let backing = tokio::time::timeout_at(
             deadline,
@@ -166,7 +167,7 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
                 encrypted_config,
                 &mut input.launch,
                 &intent,
-                &mut control,
+                &mut SandboxControl::new(&mut control, sandbox.as_mut()),
                 deadline,
             ),
         )
@@ -202,6 +203,9 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
             checked(GuestAdmissionGate::new_snp(config))?
         }
     };
+    SandboxControl::new(&mut control, sandbox.as_mut())
+        .check_running()
+        .await?;
     let startup_time = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(30));
@@ -212,13 +216,18 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
         startup_time,
     ))?;
     let result = tokio::time::timeout_at(deadline, async {
-        checked(enroll_snp_receiver(&mut channel, &gate, deadline).await)?;
+        let mut guarded = SandboxControl::new(&mut control, sandbox.as_mut());
+        checked(
+            guarded
+                .wait(enroll_snp_receiver(&mut channel, &gate, deadline))
+                .await?,
+        )?;
         let mut request = json!({"guest_nonce": gate.challenge_nonce()});
         if input.launch.session.trust.pod_admission.is_some() {
             request["delivery"] = checked(serde_json::to_value(delivery.ok_or(Rejected)?))?;
         }
-        control.publish("admission_request", &request).await?;
-        let admission: super::AdmissionRequest = control.request().await?;
+        guarded.publish("admission_request", &request).await?;
+        let admission: super::AdmissionRequest = guarded.request().await?;
         public_bytes(&admission.signed_authorization, CONTROL_BYTES)?;
         checked(gate.verify_bundle(
             &input.signed_grant,
@@ -233,12 +242,18 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
         };
         let channel = match backing {
             Rootfs::Bundled(bytes) => checked(
-                finalize_measured_custody(channel, &rootfs, &bytes, &context, bundle, deadline)
-                    .await,
+                guarded
+                    .wait(finalize_measured_custody(
+                        channel, &rootfs, &bytes, &context, bundle, deadline,
+                    ))
+                    .await?,
             )?,
             Rootfs::Encrypted(backing) => checked(
-                finalize_encrypted_custody(channel, &rootfs, &backing, &context, bundle, deadline)
-                    .await,
+                guarded
+                    .wait(finalize_encrypted_custody(
+                        channel, &rootfs, &backing, &context, bundle, deadline,
+                    ))
+                    .await?,
             )?,
         };
         publish(
@@ -298,19 +313,28 @@ async fn publish(
     mut inputs: PublicationInputs<'_>,
     deadline: Instant,
 ) -> Result<()> {
-    let mut publication =
-        checked(SnpPublication::open_channel(channel, deadline.into_std()).await)?;
+    let mut publication = checked(
+        SandboxControl::new(control, inputs.sandbox.as_mut())
+            .wait(SnpPublication::open_channel(channel, deadline.into_std()))
+            .await?,
+    )?;
     let _relay = inputs
         .relay
         .map(|(embedded, key)| gcp_startup::launch_management_relay(embedded, &key.0))
         .transpose()
         .map_err(|_| Rejected)?;
     if let Some(sandbox) = inputs.sandbox.as_mut() {
-        sandbox.attach().await.map_err(|_| Rejected)?;
+        let attached = sandbox.attach().await;
+        diagnostic_outcome(control, attached).await?;
     }
+    let mut control = SandboxControl::new(control, inputs.sandbox.as_mut());
     control.publish("ready", &json!({})).await?;
     if matches!(control.request().await?, ReadyAction::Collect) {
-        let bootstrap = checked(publication.read_bootstrap::<BootstrapCapture>().await)?;
+        let bootstrap = checked(
+            control
+                .wait(publication.read_bootstrap::<BootstrapCapture>())
+                .await?,
+        )?;
         let pack = if let Some(bootstrap) = bootstrap {
             if let Some(delivery) = inputs.delivery {
                 control
@@ -326,8 +350,8 @@ async fn publish(
             public_bytes(&receipt.signed_receipt, CONTROL_BYTES)?;
             let receipt: Signed<BootstrapReceipt> =
                 checked(serde_json::from_slice(&receipt.signed_receipt))?;
-            checked(publication.deliver_receipt(&receipt).await)?;
-            checked(publication.execution().await)?
+            checked(control.wait(publication.deliver_receipt(&receipt)).await?)?;
+            checked(control.wait(publication.execution()).await?)?
         } else {
             None
         };
@@ -354,7 +378,7 @@ async fn publish(
             }
         };
         if let Some(expected) = expected {
-            await_archive_stop(control, &expected).await?;
+            await_archive_stop_guarded(&mut control, &expected).await?;
         } else if !control.request::<StopRequest>().await?.stop {
             return Err(Rejected);
         }

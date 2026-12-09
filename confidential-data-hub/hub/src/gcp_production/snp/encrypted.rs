@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{now, ControlIo, EmbeddedRole, Instant, Launch, Result, RolePolicy};
+use super::{now, EmbeddedRole, Instant, Launch, Result, RolePolicy, SandboxControl};
 use crate::{
     gcp_production::{
         checked, hash_syntax, required_cosign_policy, trusted_erofs_builder, trusted_registry,
@@ -30,7 +30,14 @@ use image_rs::preparation::{
 };
 use kbs_protocol::gcp_snp_key_release::PreparationKey;
 use serde::Deserialize;
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,7 +89,7 @@ pub(super) async fn prepare(
     config: &Config,
     launch: &mut Launch,
     intent: &VerifiedTenantIntent,
-    control: &mut ControlIo,
+    control: &mut SandboxControl<'_>,
     deadline: Instant,
 ) -> Result<VerifiedErofsBacking> {
     let boot = role.config();
@@ -115,21 +122,18 @@ pub(super) async fn prepare(
     );
     let boot_id = checked(measured_boot_id())?;
     let issued_at = now()?;
-    let recipient = checked(
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let guest_intent =
-                checked(trust.intent(&checked(serde_json::to_vec(&signed_intent))?))?;
-            checked(PreparationKey::attest(
-                &trust,
-                &guest_intent,
-                &challenge,
-                boot_id,
-                ak,
-                issued_at,
-            ))
-        })
-        .await,
-    )??;
+    let recipient = prepare_blocking(control, move |_| {
+        let guest_intent = checked(trust.intent(&checked(serde_json::to_vec(&signed_intent))?))?;
+        checked(PreparationKey::attest(
+            &trust,
+            &guest_intent,
+            &challenge,
+            boot_id,
+            ak,
+            issued_at,
+        ))
+    })
+    .await?;
     control
         .publish("snp-key-release", recipient.capture())
         .await?;
@@ -142,59 +146,62 @@ pub(super) async fn prepare(
         now()?,
     ))?;
     let wire = checked(request.encode())?;
-    let response = loop {
-        match kbs.post(GcpLaunchRoute::SnpKeyRelease, &wire).await {
-            Ok(response) => break response,
-            Err(ClientError::Transport) if Instant::now() < deadline => {
-                session
-                    .challenge
-                    .statement
-                    .validity
-                    .check_at(now()?)
-                    .map_err(|_| Rejected)?;
-                tokio::time::sleep(Duration::from_millis(200)).await;
+    let response = control
+        .wait(async {
+            loop {
+                match kbs.post(GcpLaunchRoute::SnpKeyRelease, &wire).await {
+                    Ok(response) => break Ok(response),
+                    Err(ClientError::Transport) if Instant::now() < deadline => {
+                        session
+                            .challenge
+                            .statement
+                            .validity
+                            .check_at(now()?)
+                            .map_err(|_| Rejected)?;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(_) => break Err(Rejected),
+                }
             }
-            Err(_) => return Err(Rejected),
-        }
-    };
+        })
+        .await??;
     let response: KeyReleaseResponse = checked(serde_json::from_slice(&response))?;
     let (private_options, evidence) = checked(recipient.open(request, response, now()?))?;
     let layer = checked(
-        snp_oci::fetch_layer(
-            registry,
-            image_policy,
-            &policy.manifest_sha256,
-            &config.signature_artifact_sha256,
-            private_options,
-            LayerContentLimits {
-                ciphertext_bytes: IMAGE_BYTES,
-                private_options_bytes: 64 << 10,
-                public_options_bytes: 64 << 10,
-                plaintext_bytes: IMAGE_BYTES,
-                tar_bytes: IMAGE_BYTES,
-                tar_entries: INODES,
-                path_bytes: GCP_PATH_BYTES,
-                file_bytes: IMAGE_BYTES,
-            },
-        )
-        .await,
+        control
+            .wait(snp_oci::fetch_layer(
+                registry,
+                image_policy,
+                &policy.manifest_sha256,
+                &config.signature_artifact_sha256,
+                private_options,
+                LayerContentLimits {
+                    ciphertext_bytes: IMAGE_BYTES,
+                    private_options_bytes: 64 << 10,
+                    public_options_bytes: 64 << 10,
+                    plaintext_bytes: IMAGE_BYTES,
+                    tar_bytes: IMAGE_BYTES,
+                    tar_entries: INODES,
+                    path_bytes: GCP_PATH_BYTES,
+                    file_bytes: IMAGE_BYTES,
+                },
+            ))
+            .await?,
     )?;
-    let backing = checked(
-        tokio::task::spawn_blocking(move || {
-            let mut parent = StagingDirectory::create()?;
-            let outcome = build_rootfs(
-                checked(PrivateStagingParent::new(parent.open()?))?,
-                layer,
-                &builder,
-                deadline,
-            );
-            parent
-                .remove()
-                .map_err(|_| ProductionRejected::StagingCleanup)?;
-            outcome
-        })
-        .await,
-    )??;
+    let backing = prepare_blocking(control, move |cancelled| {
+        let mut parent = StagingDirectory::create()?;
+        let outcome = build_rootfs(
+            checked(PrivateStagingParent::new(parent.open()?))?,
+            layer,
+            &builder,
+            || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline,
+        );
+        parent
+            .remove()
+            .map_err(|_| ProductionRejected::StagingCleanup)?;
+        outcome
+    })
+    .await?;
     session
         .keywrap_sha384
         .clone_from(&evidence.authorization.statement.keywrap_sha384);
@@ -202,12 +209,35 @@ pub(super) async fn prepare(
     Ok(backing)
 }
 
+async fn prepare_blocking<T: Send + 'static>(
+    control: &mut SandboxControl<'_>,
+    work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let mut task = tokio::task::spawn_blocking(move || work(&worker_cancelled));
+    match control.wait(&mut task).await {
+        Ok(result) => checked(result)?,
+        Err(reason) => {
+            // The workflow deadline still bounds this join. A sandbox
+            // failure must not detach an otherwise cancellable builder.
+            cancelled.store(true, Ordering::Relaxed);
+            task.abort();
+            let _ = task.await;
+            Err(reason)
+        }
+    }
+}
+
 fn build_rootfs(
     parent: PrivateStagingParent,
     layer: CheckedLayerContent,
     builder: &TrustedErofsBuilder,
-    deadline: Instant,
+    cancelled: impl Fn() -> bool,
 ) -> Result<VerifiedErofsBacking> {
+    if cancelled() {
+        return Err(Rejected);
+    }
     let staging = checked(RootfsStaging::from_checked_layers(
         parent,
         vec![layer],
@@ -222,7 +252,7 @@ fn build_rootfs(
             path_components: GCP_PATH_COMPONENTS,
         },
     ))?;
-    let outcome = checked(builder.build(&staging, &|| Instant::now() >= deadline));
+    let outcome = checked(builder.build(&staging, &cancelled));
     checked(staging.discard())?;
     outcome
 }

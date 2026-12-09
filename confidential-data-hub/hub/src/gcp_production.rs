@@ -22,7 +22,7 @@ mod sandbox;
 #[cfg(feature = "gcp-production-snp")]
 mod snp;
 
-use sandbox::EarlySandbox;
+use sandbox::{EarlySandbox, SandboxControl};
 
 use crate::launch_preparation::{
     runtime::{
@@ -1359,6 +1359,13 @@ enum ArchiveControl {
 
 async fn await_archive_stop(
     control: &mut ControlIo,
+    expected: &archive_ack::Expected<'_>,
+) -> Result<()> {
+    await_archive_stop_guarded(&mut SandboxControl::new(control, None), expected).await
+}
+
+async fn await_archive_stop_guarded(
+    control: &mut SandboxControl<'_>,
     expected: &archive_ack::Expected<'_>,
 ) -> Result<()> {
     let mut archived_pack: Option<String> = None;
