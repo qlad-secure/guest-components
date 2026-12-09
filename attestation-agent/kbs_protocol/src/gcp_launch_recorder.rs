@@ -512,7 +512,7 @@ impl GcpLaunchRecorder {
         let jwe = super::launch_recorder::strict_jwe(response.jwe_bytes())?;
         let secret = Zeroizing::new(
             self.keywrap
-                .decrypt_gcp_credential_response(jwe)
+                .decrypt_oaep256_credential_response(jwe)
                 .map_err(|_| RecorderError::InvalidCredential)?,
         );
         if secret.is_empty() || secret.len() > MAX_CREDENTIAL_BYTES {

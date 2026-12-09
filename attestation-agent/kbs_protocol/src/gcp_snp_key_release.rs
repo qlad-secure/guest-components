@@ -183,7 +183,7 @@ impl PreparationKey {
         );
         response.verify(auth, &auth.policy.kbs_proof_public_key)?;
         let jwe = serde_json::from_slice(&response.jwe)?;
-        let plaintext = Zeroizing::new(self.key.decrypt_gcp_credential_response(jwe)?);
+        let plaintext = Zeroizing::new(self.key.decrypt_oaep256_credential_response(jwe)?);
         ensure!(
             !plaintext.is_empty()
                 && plaintext.len() <= execution_proof_contract::credential::MAX_CREDENTIAL_BYTES,

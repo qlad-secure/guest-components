@@ -228,16 +228,19 @@ impl TeeKeyPair {
         Self::decrypt_payload(response, Zeroizing::new(cek))
     }
 
-    #[cfg(feature = "launch-recorder-gcp")]
-    pub(crate) fn decrypt_gcp_credential_response(&self, response: Response) -> Result<Vec<u8>> {
-        if response.protected.alg != PaddingMode::OAEP.as_ref()
+    #[cfg(feature = "launch-recorder")]
+    pub(crate) fn decrypt_oaep256_credential_response(
+        &self,
+        response: Response,
+    ) -> Result<Vec<u8>> {
+        if response.protected.alg != "RSA-OAEP-256"
             || response.protected.enc != "A256GCM"
             || response.aad.is_some()
         {
-            bail!("Invalid GCP credential encryption profile");
+            bail!("Invalid RSA-OAEP-256 credential encryption profile");
         }
         let TeeKey::Rsa(key) = &self.key else {
-            bail!("GCP credential delivery requires an RSA key");
+            bail!("RSA-OAEP-256 credential delivery requires an RSA key");
         };
         let cek = key.decrypt_oaep256(&response.encrypted_key)?;
         Self::decrypt_payload(response, cek)
