@@ -1332,7 +1332,7 @@ async fn finish_attempt(
             sandbox.finish_after_archive_ack().await,
             Instant::now() + FRAME_TIMEOUT,
         ),
-        None => (Ok(()), deadline),
+        None => (Ok(()), Instant::now() + FRAME_TIMEOUT),
     };
     let wire = checked(checked(Publication::control(PublicationKind::Stop))?.encode())?;
     send_packet(&mut channel, stop_deadline, &wire, None)
