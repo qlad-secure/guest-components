@@ -16,7 +16,10 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use execution_proof_contract::{
-    gcp_snp::{key_release::KeyReleaseDelivery, session::BootstrapReceipt},
+    gcp_snp::{
+        key_release::KeyReleaseDelivery,
+        session::{BootstrapCapture, BootstrapReceipt},
+    },
     policy_receipt::verify_policy_aggregate,
     verify_launch_grant, Signed,
 };
@@ -240,10 +243,11 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
         };
         publish(
             &mut control,
-            &embedded,
             channel,
             PublicationInputs {
-                relay_key: input.management_tls_private_key_pem,
+                relay: input
+                    .management_tls_private_key_pem
+                    .map(|key| (&embedded, key)),
                 sandbox,
                 delivery,
                 archive: collector
@@ -273,7 +277,7 @@ pub(super) async fn run(embedded: EmbeddedRole, watchdog: Instant) -> Result<()>
 }
 
 struct PublicationInputs<'a> {
-    relay_key: Option<ManagementKey>,
+    relay: Option<(&'a EmbeddedRole, ManagementKey)>,
     sandbox: Option<EarlySandbox>,
     delivery: Option<&'a Signed<KeyReleaseDelivery>>,
     archive: Option<(&'a str, &'a [u8; 32])>,
@@ -290,7 +294,6 @@ fn now() -> Result<u64> {
 
 async fn publish(
     control: &mut ControlIo,
-    embedded: &EmbeddedRole,
     channel: StartupBoundChannel,
     mut inputs: PublicationInputs<'_>,
     deadline: Instant,
@@ -298,8 +301,8 @@ async fn publish(
     let mut publication =
         checked(SnpPublication::open_channel(channel, deadline.into_std()).await)?;
     let _relay = inputs
-        .relay_key
-        .map(|key| gcp_startup::launch_management_relay(embedded, &key.0))
+        .relay
+        .map(|(embedded, key)| gcp_startup::launch_management_relay(embedded, &key.0))
         .transpose()
         .map_err(|_| Rejected)?;
     if let Some(sandbox) = inputs.sandbox.as_mut() {
@@ -307,23 +310,28 @@ async fn publish(
     }
     control.publish("ready", &json!({})).await?;
     if matches!(control.request().await?, ReadyAction::Collect) {
-        let bootstrap = checked(publication.bootstrap().await)?;
-        if let Some(delivery) = inputs.delivery {
-            control
-                .publish(
-                    "snp-bootstrap",
-                    &json!({"capture": bootstrap, "delivery": delivery}),
-                )
-                .await?;
+        let bootstrap = checked(publication.read_bootstrap::<BootstrapCapture>().await)?;
+        let pack = if let Some(bootstrap) = bootstrap {
+            if let Some(delivery) = inputs.delivery {
+                control
+                    .publish(
+                        "snp-bootstrap",
+                        &json!({"capture": bootstrap, "delivery": delivery}),
+                    )
+                    .await?;
+            } else {
+                control.publish("snp-bootstrap", &bootstrap).await?;
+            }
+            let receipt: ReceiptRequest = control.request().await?;
+            public_bytes(&receipt.signed_receipt, CONTROL_BYTES)?;
+            let receipt: Signed<BootstrapReceipt> =
+                checked(serde_json::from_slice(&receipt.signed_receipt))?;
+            checked(publication.deliver_receipt(&receipt).await)?;
+            checked(publication.execution().await)?
         } else {
-            control.publish("snp-bootstrap", &bootstrap).await?;
-        }
-        let receipt: ReceiptRequest = control.request().await?;
-        public_bytes(&receipt.signed_receipt, CONTROL_BYTES)?;
-        let receipt: Signed<BootstrapReceipt> =
-            checked(serde_json::from_slice(&receipt.signed_receipt))?;
-        checked(publication.deliver_receipt(&receipt).await)?;
-        let expected = match (checked(publication.execution().await)?, inputs.archive) {
+            None
+        };
+        let expected = match (pack, inputs.archive) {
             (Some(pack), Some((attempt, key))) => {
                 let bytes = checked(serde_json::to_vec(&pack))?;
                 let expected =
