@@ -4,11 +4,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   guest-preparation:
+    name: Test credentials and build guest preparation profiles
     runs-on: ubuntu-24.04
     env:
       RUSTUP_TOOLCHAIN: 1.99.1
