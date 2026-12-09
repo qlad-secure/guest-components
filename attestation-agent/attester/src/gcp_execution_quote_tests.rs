@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     fs,
-    os::unix::fs::{symlink, FileTypeExt},
+    os::unix::fs::{FileTypeExt, symlink},
 };
 
 fn report() -> [u8; 64] {
@@ -151,10 +151,12 @@ fn bounded_reads_reject_symlinks_directories_fifo_empty_and_oversize() {
     assert!(read_at(&dir, c"directory", 32).is_err());
     let path = CString::new(temp.path().join("fifo").as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-    assert!(fs::metadata(temp.path().join("fifo"))
-        .unwrap()
-        .file_type()
-        .is_fifo());
+    assert!(
+        fs::metadata(temp.path().join("fifo"))
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
     assert!(read_at(&dir, c"fifo", 32).is_err());
     assert!(read_at(&dir, c"data", 0).is_err());
     assert!(read_at(&dir, c"data", MAX_GCP_CCEL_BYTES + 1).is_err());

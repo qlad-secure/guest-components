@@ -2,23 +2,23 @@
 
 //! Preparation owns the unwrap key before Kata can create the final task.
 use crate::keypair::{TeeKeyAlgorithm, TeeKeyPair};
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{Result, anyhow, ensure};
 use attester::gcp_snp::{read_snp_report, shielded_quote};
 use execution_proof_contract::{
-    bootstrap::{verify_bootstrap_challenge, BootstrapChallenge, VerifiedTenantIntent},
-    gcp_bootstrap::{GcpBootstrapBinding, GCP_BOOTSTRAP_BINDING_PURPOSE, GCP_BOOTSTRAP_VERSION},
+    Signed,
+    bootstrap::{BootstrapChallenge, VerifiedTenantIntent, verify_bootstrap_challenge},
+    gcp_bootstrap::{GCP_BOOTSTRAP_BINDING_PURPOSE, GCP_BOOTSTRAP_VERSION, GcpBootstrapBinding},
     gcp_snp::{
+        ReportContext,
         key_release::{KeyReleaseAuthorization, KeyReleaseRequest, KeyReleaseResponse},
         session::{BootstrapCapture, KeyReleaseEvidence, Trust},
         shielded_quote_nonce,
-        wire::{fixed_hex, Evidence},
-        ReportContext,
+        wire::{Evidence, fixed_hex},
     },
-    Signed,
 };
 use kbs_types::TeePubKey;
 use ring::{
-    digest::{digest, SHA384},
+    digest::{SHA384, digest},
     rand::{SecureRandom, SystemRandom},
     signature::{Ed25519KeyPair, KeyPair},
 };

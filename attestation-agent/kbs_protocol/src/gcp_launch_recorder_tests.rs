@@ -3,17 +3,17 @@
 
 use super::*;
 use base64::engine::general_purpose::STANDARD;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use execution_proof_contract::{
+    GRANT_PURPOSE, LaunchGrant, Signed, VERSION, ValidityWindow,
     gcp_credential::{
-        GcpCredentialDeliveryV2, CREDENTIAL_DELIVERY_PROFILE, CREDENTIAL_DELIVERY_PURPOSE,
-        CREDENTIAL_DELIVERY_VERSION,
+        CREDENTIAL_DELIVERY_PROFILE, CREDENTIAL_DELIVERY_PURPOSE, CREDENTIAL_DELIVERY_VERSION,
+        GcpCredentialDeliveryV2,
     },
     gcp_policy_receipt::GcpLaunchPolicyAggregateV2,
     policy_receipt::PolicyCommitments,
-    LaunchGrant, Signed, ValidityWindow, GRANT_PURPOSE, VERSION,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn key() -> Ed25519KeyPair {
     let encoded = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
@@ -291,10 +291,11 @@ async fn signed_aggregate_derivation_requires_signature_static_scope_and_local_c
         .unwrap()
     };
     let signed = wire(statement.clone(), &f.proof);
-    assert!(f
-        .recorder
-        .pin_signed_aggregate(&wire(statement.clone(), &key()))
-        .is_err());
+    assert!(
+        f.recorder
+            .pin_signed_aggregate(&wire(statement.clone(), &key()))
+            .is_err()
+    );
     assert!(f.recorder.expected.is_none());
     for modify in [
         |s: &mut GcpLaunchPolicyAggregateV2| s.as_evaluation.policy_id = "other".into(),
@@ -305,10 +306,11 @@ async fn signed_aggregate_derivation_requires_signature_static_scope_and_local_c
     ] {
         let mut altered = statement.clone();
         modify(&mut altered);
-        assert!(f
-            .recorder
-            .pin_signed_aggregate(&wire(altered, &f.proof))
-            .is_err());
+        assert!(
+            f.recorder
+                .pin_signed_aggregate(&wire(altered, &f.proof))
+                .is_err()
+        );
         assert!(f.recorder.expected.is_none());
     }
     let expected = f.recorder.pin_signed_aggregate(&signed).unwrap();
@@ -504,10 +506,11 @@ async fn wrong_context_is_rejected_before_decrypt_and_authenticated_bad_aead_con
     let response = f.response(&aggregate, &jwe);
     let mut mixed: Value = serde_json::from_slice(&response).unwrap();
     mixed["boot_binding_sha384"] = json!("aa".repeat(48));
-    assert!(f
-        .recorder
-        .decrypt_credential_response(&serde_json::to_vec(&mixed).unwrap(), &aggregate)
-        .is_err());
+    assert!(
+        f.recorder
+            .decrypt_credential_response(&serde_json::to_vec(&mixed).unwrap(), &aggregate)
+            .is_err()
+    );
     assert!(!f.recorder.consumed);
     let mut malformed: Value = serde_json::from_slice(&jwe).unwrap();
     malformed["tag"] = json!(URL_SAFE_NO_PAD.encode([0; 16]));

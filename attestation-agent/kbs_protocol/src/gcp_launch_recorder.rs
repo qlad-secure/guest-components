@@ -10,23 +10,23 @@
 use crate::keypair::{TeeKeyAlgorithm, TeeKeyPair};
 use execution_proof_client::gcp::{GcpClientProtocol, VerifiedGcpCredentialResponse};
 use execution_proof_contract::{
-    gcp_boot_binding::GcpBootBindingV1,
-    gcp_bootstrap::{
-        self, GcpBootstrapBinding, GcpBootstrapChallenge, GCP_BOOTSTRAP_BINDING_PURPOSE,
-        GCP_BOOTSTRAP_VERSION,
-    },
-    gcp_session::GcpLaunchEvidence,
-    policy_receipt::ResourcePolicyRequest,
-};
-use execution_proof_contract::{
+    GrantExpectations, LaunchBinding,
     gcp_credential::{
-        GcpDeliveryExpectations, VerifiedGcpCredentialDelivery, MAX_CREDENTIAL_BYTES,
+        GcpDeliveryExpectations, MAX_CREDENTIAL_BYTES, VerifiedGcpCredentialDelivery,
     },
     gcp_policy_receipt::{
         GcpAggregateExpectations, POLICY_AGGREGATE_PROFILE, POLICY_AGGREGATE_PURPOSE,
         POLICY_AGGREGATE_VERSION,
     },
-    GrantExpectations, LaunchBinding,
+};
+use execution_proof_contract::{
+    gcp_boot_binding::GcpBootBindingV1,
+    gcp_bootstrap::{
+        self, GCP_BOOTSTRAP_BINDING_PURPOSE, GCP_BOOTSTRAP_VERSION, GcpBootstrapBinding,
+        GcpBootstrapChallenge,
+    },
+    gcp_session::GcpLaunchEvidence,
+    policy_receipt::ResourcePolicyRequest,
 };
 use ring::{
     digest,
@@ -35,9 +35,9 @@ use ring::{
 };
 use zeroize::Zeroizing;
 
+pub use super::launch_recorder::RecorderError;
 #[cfg(feature = "launch-recorder-gcp-tdx")]
 pub use attester::gcp_execution_quote::{GcpExecutionQuoteError, ReportCleanupError};
-pub use super::launch_recorder::RecorderError;
 
 /// Trusted static scope. This is not an RPC payload or an inferred server result.
 pub struct GcpRecorderConfig {
@@ -572,7 +572,7 @@ fn quote_error(error: attester::gcp_execution_quote::GcpQuoteCollectionError) ->
     let cause = match error {
         attester::gcp_execution_quote::GcpQuoteCollectionError::Collection(cause) => cause,
         attester::gcp_execution_quote::GcpQuoteCollectionError::ReportCleanup(failure) => {
-            return RecorderError::ReportCleanup(failure)
+            return RecorderError::ReportCleanup(failure);
         }
     };
     match cause {
