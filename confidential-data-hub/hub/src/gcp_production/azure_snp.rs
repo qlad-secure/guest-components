@@ -141,7 +141,9 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
                     return Err(Rejected);
                 }
                 let settings = encrypted::Config::load_for(&role, KeyReleaseProfile::Azure)?;
-                if settings.collector_public_key.is_none() || policy.encrypted.is_none() {
+                let ack = settings.collector_public_key.ok_or(Rejected)?;
+                let release = &policy.encrypted.as_ref().ok_or(Rejected)?.release;
+                if ack == release.kbs_proof_public_key || ack == policy.tenant_public_key {
                     return Err(Rejected);
                 }
                 sandbox
@@ -150,11 +152,11 @@ pub(super) async fn run(role: EmbeddedRole, watchdog: Instant) -> Result<()> {
                     .bind_pod(
                         &input.launch.container_id,
                         &intent.statement().effective_launch_sha384,
-                        format!(
-                            "{}@sha256:{}",
-                            settings.registry_repository,
-                            intent.statement().selected_manifest_sha256
-                        ),
+                        pod_image(
+                            wire,
+                            &settings.registry_repository,
+                            &intent.statement().selected_manifest_sha256,
+                        )?,
                         &input.launch.effective_spec,
                         pod.pod.alias.clone(),
                     )
@@ -380,6 +382,47 @@ fn now() -> Result<u64> {
     Ok(checked(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))?.as_secs())
 }
 
+// Called only after PodEnrollment::verify authenticated the complete wire.
+// The measured pull and Cosign policy still select the internal repository.
+fn pod_image(wire: &str, repository: &str, digest: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Selection {
+        image: String,
+        internal_image: String,
+    }
+    #[derive(Deserialize)]
+    struct Enrollment {
+        pod: Selection,
+    }
+    let Enrollment { pod } = checked(serde_json::from_str(wire))?;
+    let suffix = format!("@sha256:{digest}");
+    if pod.internal_image != format!("{repository}{suffix}")
+        || !pod.image.ends_with(&suffix)
+        || pod.image.matches('@').count() != 1
+    {
+        return Err(Rejected);
+    }
+    Ok(pod.image)
+}
+
+// Never wait on an unauthenticated timestamp. Verify the entire permit
+// at its first possible instant, then again against the actual guest clock.
+fn permit_wait(
+    current: u64,
+    earliest: u64,
+    verify: impl Fn(u64) -> std::result::Result<(), execution_proof_contract::Error>,
+) -> Result<Option<Duration>> {
+    use execution_proof_contract::Error;
+    match verify(current) {
+        Ok(()) => Ok(None),
+        Err(Error::NotYetValid) if earliest > current => {
+            checked(verify(earliest))?;
+            Ok(Some(Duration::from_secs(earliest - current)))
+        }
+        _ => Err(Rejected),
+    }
+}
+
 async fn prepare(
     role: &EmbeddedRole,
     launch: &Launch,
@@ -419,14 +462,26 @@ async fn prepare(
     *phase = "preparation_authorization_read";
     let encrypted::Authorization { authorization } = control.request().await?;
     *phase = "preparation_authorization_verify";
-    checked(verify_authorization(
-        &authorization,
-        &role.config().roots.authority_public_key,
-        release,
-        intent,
-        challenge,
-        now()?,
-    ))?;
+    let verify = |at| {
+        verify_authorization(
+            &authorization,
+            &role.config().roots.authority_public_key,
+            release,
+            intent,
+            challenge,
+            at,
+        )
+    };
+    let statement = &authorization.statement;
+    let earliest = statement.validity.not_before.max(statement.appraised_at);
+    if let Some(wait) = permit_wait(now()?, earliest, verify)? {
+        *phase = "preparation_authorization_future";
+        if wait >= deadline.saturating_duration_since(Instant::now()) {
+            return Err(Rejected);
+        }
+        tokio::time::sleep(wait).await;
+        checked(verify(now()?))?;
+    }
     *phase = "preparation_authorization_binding";
     let permit = &authorization.statement;
     if permit.boot_id != capture.boot_id
@@ -483,4 +538,45 @@ enum ReadyAction {
 #[serde(deny_unknown_fields)]
 struct ReceiptInput {
     signed_receipt: Vec<u8>,
+}
+
+#[cfg(test)]
+mod azure_permit_tests {
+    use super::*;
+    use execution_proof_contract::Error;
+
+    #[test]
+    fn waits_only_for_an_authenticated_future_permit() {
+        let window = |at| match at {
+            0..=999 => Err(Error::NotYetValid),
+            1000..=1001 => Ok(()),
+            _ => Err(Error::BindingMismatch),
+        };
+        assert_eq!(
+            permit_wait(999, 1000, window).unwrap(),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(permit_wait(1000, 1000, window).unwrap(), None);
+        assert!(permit_wait(1002, 1000, window).is_err());
+        assert!(permit_wait(999, 1002, window).is_err());
+        assert!(permit_wait(999, 1000, |_| Err(Error::NotYetValid)).is_err());
+    }
+
+    #[test]
+    fn measured_source_and_cri_reference_have_one_digest() {
+        let wire =
+            r#"{"pod":{"image":"acr/app@sha256:ab","internal_image":"private/app@sha256:ab"}}"#;
+        assert_eq!(
+            pod_image(wire, "private/app", "ab").unwrap(),
+            "acr/app@sha256:ab"
+        );
+        assert!(pod_image(wire, "foreign/app", "ab").is_err());
+        assert!(pod_image(wire, "private/app", "cd").is_err());
+        assert!(pod_image(
+            &wire.replace("acr/app@sha256:ab", "acr/app@sha256:cd"),
+            "private/app",
+            "ab"
+        )
+        .is_err());
+    }
 }

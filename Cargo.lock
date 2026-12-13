@@ -3004,7 +3004,7 @@ dependencies = [
 [[package]]
 name = "execution-proof-client"
 version = "0.1.0"
-source = "git+https://github.com/SupperZum/execution-proof.git?rev=ae5ba0f965a72b9b456fbac2afc32bc546663624#ae5ba0f965a72b9b456fbac2afc32bc546663624"
+source = "git+https://github.com/SupperZum/execution-proof.git?rev=79f4d6c217c4f20dad8031f1153fa62f8c43639a#79f4d6c217c4f20dad8031f1153fa62f8c43639a"
 dependencies = [
  "base64 0.22.1",
  "execution-proof-contract",
@@ -3019,7 +3019,7 @@ dependencies = [
 [[package]]
 name = "execution-proof-contract"
 version = "0.1.0"
-source = "git+https://github.com/SupperZum/execution-proof.git?rev=ae5ba0f965a72b9b456fbac2afc32bc546663624#ae5ba0f965a72b9b456fbac2afc32bc546663624"
+source = "git+https://github.com/SupperZum/execution-proof.git?rev=79f4d6c217c4f20dad8031f1153fa62f8c43639a#79f4d6c217c4f20dad8031f1153fa62f8c43639a"
 dependencies = [
  "ring",
  "serde",
@@ -3029,7 +3029,7 @@ dependencies = [
 [[package]]
 name = "execution-proof-handoff"
 version = "0.1.0"
-source = "git+https://github.com/SupperZum/execution-proof.git?rev=ae5ba0f965a72b9b456fbac2afc32bc546663624#ae5ba0f965a72b9b456fbac2afc32bc546663624"
+source = "git+https://github.com/SupperZum/execution-proof.git?rev=79f4d6c217c4f20dad8031f1153fa62f8c43639a#79f4d6c217c4f20dad8031f1153fa62f8c43639a"
 dependencies = [
  "execution-proof-contract",
  "libc",
