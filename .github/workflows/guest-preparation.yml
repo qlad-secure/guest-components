@@ -62,5 +62,8 @@ jobs:
       - name: Build GCP SEV-SNP preparation
         run: cargo build --locked -p confidential-data-hub --no-default-features --features gcp-production-snp --bin gcp-proof-preparation
 
+      - name: Test Azure MAA helper supervision
+        run: cargo test --locked -p attester --no-default-features --features execution-quote-azure-snp --lib
+
       - name: Build Azure SEV-SNP preparation
         run: cargo build --locked -p confidential-data-hub --no-default-features --features azure-snp-production --bin gcp-proof-preparation

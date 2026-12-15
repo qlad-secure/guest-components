@@ -422,6 +422,7 @@ dependencies = [
  "iocuddle 0.3.0",
  "kbs-types 0.18.0",
  "libc",
+ "nix 0.31.3",
  "num-traits",
  "nv-attestation-sdk",
  "occlum_dcap",
