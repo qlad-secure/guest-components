@@ -32,8 +32,10 @@ pub use symmetric::*;
 mod asymmetric;
 pub use asymmetric::*;
 
+#[cfg(feature = "mlkem")]
 mod mlkem;
 pub mod rand;
+#[cfg(feature = "mlkem")]
 pub use mlkem::*;
 
 #[cfg(feature = "kms_unwrap")]

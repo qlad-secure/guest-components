@@ -11,6 +11,18 @@ pub use api::*;
 
 pub mod hub;
 
+#[cfg(feature = "launch-credential")]
+pub mod launch_credential;
+
+#[cfg(feature = "launch-preparation")]
+pub mod launch_preparation;
+
+#[cfg(feature = "gcp-production")]
+pub mod gcp_production;
+
+#[cfg(feature = "gcp-snp-publication")]
+pub mod gcp_snp_publication;
+
 pub mod auth;
 
 pub mod config;

@@ -94,3 +94,6 @@ For retrieving TPM quote, run the following:
 ```sh
 ../../target/release/evidence_getter commandline 12345678
 ```
+## GCP SNP execution evidence
+
+The opt-in `execution-quote-gcp-snp` feature collects the raw VMPL 0 AMD report, VCEK and TCG event log on a GCP Milan VM. The recorder computes the Shielded quote nonce from those exact bytes using its evidence contract, then requests the RSA AK quote over PCRs 0, 4, 7, 9, 12 and 13. Collection requires the SEV guest TSM provider mounted on configfs, securityfs and access to the guest TPM device. The caller supplies the Google AK intermediate certificate. [Collector API](src/gcp_snp.rs)

@@ -44,6 +44,9 @@ clap = "~4.6.1"
 config = "0.15.23"
 const_format = "0.2.36"
 ctr = "0.10.0"
+execution-proof-client = { git = "https://github.com/SupperZum/execution-proof.git", rev = "92cf19b3202a35b884ecc891d5c06dfce797eb69" }
+execution-proof-contract = { git = "https://github.com/SupperZum/execution-proof.git", rev = "92cf19b3202a35b884ecc891d5c06dfce797eb69" }
+execution-proof-handoff = { git = "https://github.com/SupperZum/execution-proof.git", rev = "92cf19b3202a35b884ecc891d5c06dfce797eb69" }
 google-cloud-auth = { version = "=1.16.0", default-features = false }
 google-cloud-kms-v1 = "=1.14.0"
 hex = "0.4.3"

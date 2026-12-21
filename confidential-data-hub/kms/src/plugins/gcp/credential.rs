@@ -1,7 +1,19 @@
 use serde_json::Value;
 
-pub(crate) fn parse_credential(contents: &str) -> serde_json::Result<Value> {
-    let value: Value = serde_json::from_str(contents)?;
+pub(super) struct ServiceAccountKey(pub(super) Value);
+
+impl Drop for ServiceAccountKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(Value::String(pem)) = self.0.get_mut("private_key") {
+            pem.zeroize();
+        }
+    }
+}
+
+pub(super) fn parse_credential(contents: &str) -> serde_json::Result<ServiceAccountKey> {
+    let key = ServiceAccountKey(serde_json::from_str(contents)?);
+    let value = &key.0;
     if value.get("type").and_then(Value::as_str) != Some("service_account") {
         return Err(serde::de::Error::custom(
             "credential `type` must be \"service_account\"",
@@ -19,7 +31,7 @@ pub(crate) fn parse_credential(contents: &str) -> serde_json::Result<Value> {
             )));
         }
     }
-    Ok(value)
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -38,7 +50,7 @@ mod tests {
     fn parse_service_account_key() {
         let credential = parse_credential(SA_JSON).unwrap();
         assert_eq!(
-            credential.get("client_email").and_then(|v| v.as_str()),
+            credential.0.get("client_email").and_then(|v| v.as_str()),
             Some("svc@proj-1.iam.gserviceaccount.com")
         );
     }
